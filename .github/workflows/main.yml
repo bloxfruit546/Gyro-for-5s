@@ -1,0 +1,95 @@
+name: Build HorizonCam5s (iOS 12 arm64 .ipa & .deb)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  core-cpp-tests:
+    name: CoreStabilizer C++17 Tests & Benchmark
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure & Build C++17 Core
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j4
+
+      - name: Run CTest
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Run Benchmark CLI & Python Verification
+        run: |
+          ./build/hc_benchmark_cli --out build/horizoncam_v1.0.0.json
+          python3 tools/verify_horizoncam5s.py
+
+      - name: Upload Benchmark JSON
+        uses: actions/upload-artifact@v4
+        with:
+          name: HorizonCam5s-Benchmark-JSON
+          path: build/horizoncam_v1.0.0.json
+
+  build-ios12:
+    name: Build iOS 12.0 arm64 (.ipa + gzip .deb)
+    runs-on: macos-latest
+    needs: core-cpp-tests
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen & ldid & dpkg
+        run: brew install xcodegen ldid dpkg
+
+      - name: Generate AppIcon PNGs & Xcode Project
+        run: |
+          python3 scripts/generate_appicon.py
+          xcodegen generate
+
+      - name: Build arm64 Release App
+        run: |
+          xcodebuild \
+            -project HorizonCam5s.xcodeproj \
+            -scheme HorizonCam5s \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            SYMROOT="$PWD/build" \
+            build
+
+      - name: Package Sideloadly .ipa & iOS 12 gzip .deb
+        run: |
+          APP_PATH="build/Release-iphoneos/HorizonCam5s.app"
+          test -f "$APP_PATH/Assets.car" || { echo "Missing Assets.car"; exit 1; }
+          if [ ! -f "$APP_PATH/AppIcon60x60@2x.png" ]; then
+            cp "App/Assets.xcassets/AppIcon.appiconset/Icon-60@2x.png" "$APP_PATH/AppIcon60x60@2x.png"
+          fi
+
+          # 1. Sideloadly .ipa
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/
+          (cd dist && zip -qr HorizonCam5s-iOS12-Sideloadly.ipa Payload)
+
+          # 2. Jailbreak iOS 12 .deb (strictly gzip compressed)
+          mkdir -p deb_stage/DEBIAN deb_stage/Applications
+          cp packaging/DEBIAN/control deb_stage/DEBIAN/control
+          cp packaging/DEBIAN/postinst deb_stage/DEBIAN/postinst
+          chmod 0755 deb_stage/DEBIAN/postinst
+          cp -R "$APP_PATH" deb_stage/Applications/HorizonCam5s.app
+          ldid -Sentitlements.plist deb_stage/Applications/HorizonCam5s.app/HorizonCam5s
+          dpkg-deb -Zgzip --root-owner-group -b deb_stage dist/com.horizoncam5s.app_1.0.0_iphoneos-arm.deb
+
+      - name: Upload .ipa & .deb artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: HorizonCam5s-iOS12-Packages
+          path: |
+            dist/HorizonCam5s-iOS12-Sideloadly.ipa
+            dist/com.horizoncam5s.app_1.0.0_iphoneos-arm.deb
