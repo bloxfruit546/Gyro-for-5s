@@ -16,6 +16,6 @@ python tools/verify_horizoncam5s.py
 ```
 
 ## Cloud Build (`.ipa` + `.deb`)
-Push to GitHub to trigger `.github/workflows/build-ios12-release.yml`, producing:
+Push to GitHub to trigger `.github/workflows/build-ios12.yml`, producing:
 - `HorizonCam5s-iOS12-Sideloadly.ipa`
 - `com.horizoncam5s.app_1.0.0_iphoneos-arm.deb` (`dpkg-deb -Zgzip`)

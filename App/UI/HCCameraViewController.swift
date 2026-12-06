@@ -442,9 +442,9 @@ extension HCCameraViewController: HCTopControlBarDelegate, HCQuickDrawerDelegate
 
         let angle: CGFloat
         switch screenQuadrantDeg {
-        case 90: angle = .pi / 2.0
-        case 270: angle = -.pi / 2.0
-        case 180: angle = .pi
+        case 0: angle = .pi / 2.0
+        case 180: angle = -.pi / 2.0
+        case 270: angle = .pi
         default: angle = 0.0
         }
         let iconTransform = CGAffineTransform(rotationAngle: angle)

@@ -274,6 +274,8 @@ final class HCCameraController: NSObject {
                 }
             } else {
                 self.recordingStartWallTime = CFAbsoluteTimeGetCurrent()
+                self.activeStabilizeParams.screenQuadrantDeg = self.screenQuadrantDeg
+                self.stabilizerBridge.updateParams(self.activeStabilizeParams)
                 let xform = self.computeVideoTransform()
                 _ = self.recorder.startRecording(
                     sensorConfig: self.activeSensorConfig,
@@ -528,9 +530,9 @@ final class HCCameraController: NSObject {
                 guard let self = self, let d = data, err == nil else { return }
                 self.stabilizerBridge.pushAccelTimestamp(d.timestamp, ax: d.acceleration.x, ay: d.acceleration.y, az: d.acceleration.z)
                 if abs(d.acceleration.y) >= abs(d.acceleration.x) {
-                    self.screenQuadrantDeg = (d.acceleration.y < 0.0) ? 0 : 180
+                    self.screenQuadrantDeg = (d.acceleration.y < 0.0) ? 90 : 270
                 } else {
-                    self.screenQuadrantDeg = (d.acceleration.x > 0.0) ? 270 : 90
+                    self.screenQuadrantDeg = (d.acceleration.x < 0.0) ? 0 : 180
                 }
                 if self.recorder.isRecording {
                     self.recorder.pushImuAccel(timestampSec: d.timestamp, ax: d.acceleration.x, ay: d.acceleration.y, az: d.acceleration.z)

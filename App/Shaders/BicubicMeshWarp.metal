@@ -1,10 +1,6 @@
 #include <metal_stdlib>
 using namespace metal;
 
-struct HCVertexIn {
-    float4 posAndUV [[attribute(0)]]; // xy: NDC position, zw: normalized source UV
-};
-
 struct HCVertexOut {
     float4 position [[position]];
     float2 srcUV;
@@ -12,7 +8,7 @@ struct HCVertexOut {
 
 struct HCWarpUniforms {
     float4 texSizes;     // (inLumaW, inLumaH, inChromaW, inChromaH)
-    float4 sharpAndEdge; // (casStrength, edgeMode [0=black,1=mirror], isFullRange601, vignetteGuard)
+    float4 sharpAndEdge; // (casStrength, edgeMode [0=black,1=mirror], isFullRange601, isFrontCamera)
     float4 horizonHud;   // (rollAngleRad, showLevelHud, isLocked360, aspectOut)
 };
 
@@ -23,6 +19,21 @@ vertex HCVertexOut vertex_warp_mesh(
     const float4 v = vertices[vid];
     HCVertexOut out;
     out.position = float4(v.x, v.y, 0.0f, 1.0f);
+    out.srcUV = v.zw;
+    return out;
+}
+
+// Rotates native .landscapeRight NDC by 90 deg CW for Portrait-locked MTKView (+ optional selfie mirror)
+vertex HCVertexOut vertex_warp_preview(
+    const device float4* vertices [[buffer(0)]],
+    constant HCWarpUniforms& u [[buffer(1)]],
+    uint vid [[vertex_id]]
+) {
+    const float4 v = vertices[vid];
+    HCVertexOut out;
+    const float px = (u.sharpAndEdge.w > 0.5f) ? -v.y : v.y;
+    const float py = -v.x;
+    out.position = float4(px, py, 0.0f, 1.0f);
     out.srcUV = v.zw;
     return out;
 }

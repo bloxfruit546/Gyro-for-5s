@@ -41,9 +41,11 @@ final class HCPhotosManager {
                 completion(false)
                 return
             }
+            let tempURL = writeTempJPEG(image)
             PHPhotoLibrary.shared().performChanges({
-                PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: writeTempJPEG(image))
+                PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: tempURL)
             }) { success, _ in
+                try? FileManager.default.removeItem(at: tempURL)
                 DispatchQueue.main.async {
                     completion(success)
                 }

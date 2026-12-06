@@ -20,9 +20,13 @@ targets:
     type: application
     platform: iOS
     sources:
-      - path: App
-        excludes:
-          - "Info.plist"
+      - path: App/AppDelegate.swift
+      - path: App/Camera
+      - path: App/MetalBridge
+      - path: App/Stabilizer
+      - path: App/UI
+      - path: App/Shaders/BicubicMeshWarp.metal
+      - path: App/Assets.xcassets
       - path: CoreStabilizer/src
     settings:
       base:

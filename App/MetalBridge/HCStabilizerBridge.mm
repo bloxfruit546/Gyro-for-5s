@@ -113,12 +113,22 @@ hc::TrajectorySolveConfig toCppParams(HCStabilizeParamsObjC *cfg) {
     hc::Quat _prevPreviewQuat;
     bool _hasPrevPreview;
     double _prevRecZoom;
-    double _currentHorizonRollDeg;
-    double _currentZoomUsed;
+    double _cachedHorizonRollDeg;
+    double _cachedZoomUsed;
 }
 
 - (nullable id<MTLDevice>)metalDevice {
     return _device;
+}
+
+- (double)currentHorizonRollDeg {
+    std::lock_guard<std::mutex> lock(_imuMutex);
+    return _cachedHorizonRollDeg;
+}
+
+- (double)currentZoomUsed {
+    std::lock_guard<std::mutex> lock(_imuMutex);
+    return _cachedZoomUsed;
 }
 
 - (instancetype)initWithSensorConfig:(HCSensorConfigObjC *)sensorConfig
@@ -132,7 +142,8 @@ hc::TrajectorySolveConfig toCppParams(HCStabilizeParamsObjC *cfg) {
         _prevPreviewQuat = hc::Quat::identity();
         _hasPrevPreview = false;
         _prevRecZoom = 1.0;
-        _currentZoomUsed = 1.0;
+        _cachedHorizonRollDeg = 0.0;
+        _cachedZoomUsed = 1.0;
 
         hc::VQFConfig vcfg;
         vcfg.isFrontCamera = _sensor.isFrontCamera;
@@ -163,14 +174,15 @@ hc::TrajectorySolveConfig toCppParams(HCStabilizeParamsObjC *cfg) {
     if (!lib) return;
 
     id<MTLFunction> vertFn = [lib newFunctionWithName:@"vertex_warp_mesh"];
+    id<MTLFunction> previewVertFn = [lib newFunctionWithName:@"vertex_warp_preview"];
     id<MTLFunction> previewFrag = [lib newFunctionWithName:@"fragment_viewfinder_yuv_rgb"];
     id<MTLFunction> lumaFrag = [lib newFunctionWithName:@"fragment_bicubic5tap_luma"];
     id<MTLFunction> chromaFrag = [lib newFunctionWithName:@"fragment_bicubic4tap_chroma"];
 
     NSError *err = nil;
-    if (vertFn && previewFrag) {
+    if (previewVertFn && previewFrag) {
         MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
-        desc.vertexFunction = vertFn;
+        desc.vertexFunction = previewVertFn;
         desc.fragmentFunction = previewFrag;
         desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
         _previewPipeline = [_device newRenderPipelineStateWithDescriptor:desc error:&err];
@@ -286,23 +298,27 @@ hc::TrajectorySolveConfig toCppParams(HCStabilizeParamsObjC *cfg) {
     HCWarpUniformsMetal uni{};
     {
         std::lock_guard<std::mutex> lock(_imuMutex);
+        hc::TrajectorySolveConfig previewParams = _params;
+        if (previewParams.horizonMode == hc::HorizonMode::Lock360) {
+            previewParams.screenQuadrantDeg = 90;
+        }
         const hc::Quat qRaw = _vqf.sampleOrientationAt(frameMidSec);
-        _currentHorizonRollDeg = hc::lie::computeRollErrorDeg(qRaw, hc::VQFEstimator::worldGravityDown(), _params.screenQuadrantDeg);
+        _cachedHorizonRollDeg = hc::lie::computeRollErrorDeg(qRaw, hc::VQFEstimator::worldGravityDown(), previewParams.screenQuadrantDeg);
         const hc::Quat qPreview = hc::LookaheadTrajectorySolver::solveLivePreviewPose(
-            _vqf, frameMidSec, _params, _prevPreviewQuat, _hasPrevPreview
+            _vqf, frameMidSec, previewParams, _prevPreviewQuat, _hasPrevPreview
         );
         const double zNeeded = hc::LookaheadTrajectorySolver::computeRequiredZoom(
             (qRaw.conjugate() * qPreview).normalized(), _sensor, 4.0
         );
-        const double previewZoom = (_params.maxZoomCap > 1.0) ? std::min(_params.maxZoomCap, std::max(1.08, zNeeded)) : std::max(1.08, zNeeded);
-        _currentZoomUsed = previewZoom;
+        const double previewZoom = (previewParams.maxZoomCap > 1.0) ? std::min(previewParams.maxZoomCap, std::max(1.08, zNeeded)) : std::max(1.08, zNeeded);
+        _cachedZoomUsed = previewZoom;
         hc::WarpMeshGenerator::generateFrameMesh(
-            _vqf, frameMidSec, qPreview, previewZoom, _sensor, _params.rollingShutterCorrection, vtxPtr
+            _vqf, frameMidSec, qPreview, previewZoom, _sensor, previewParams.rollingShutterCorrection, vtxPtr
         );
         uni.texSizes = simd_make_float4((float)w, (float)h, (float)cw, (float)ch);
-        uni.sharpAndEdge = simd_make_float4(_casStrength, (float)_edgeMode, 1.0f, 0.0f);
-        uni.horizonHud = simd_make_float4((float)_currentHorizonRollDeg, 1.0f,
-                                          (_params.horizonMode == hc::HorizonMode::Lock360) ? 1.0f : 0.0f,
+        uni.sharpAndEdge = simd_make_float4(_casStrength, (float)_edgeMode, 1.0f, _sensor.isFrontCamera ? 1.0f : 0.0f);
+        uni.horizonHud = simd_make_float4((float)_cachedHorizonRollDeg, 1.0f,
+                                          (previewParams.horizonMode == hc::HorizonMode::Lock360) ? 1.0f : 0.0f,
                                           (float)_sensor.outWidth / (float)std::max(1u, _sensor.outHeight));
     }
 
@@ -310,6 +326,7 @@ hc::TrajectorySolveConfig toCppParams(HCStabilizeParamsObjC *cfg) {
     id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
     [enc setRenderPipelineState:_previewPipeline];
     [enc setVertexBuffer:_vertexRing[slot] offset:0 atIndex:0];
+    [enc setVertexBytes:&uni length:sizeof(uni) atIndex:1];
     [enc setFragmentTexture:yTex atIndex:0];
     [enc setFragmentTexture:uvTex atIndex:1];
     [enc setFragmentSamplerState:_linearSampler atIndex:0];
@@ -492,6 +509,11 @@ hc::TrajectorySolveConfig toCppParams(HCStabilizeParamsObjC *cfg) {
     float _casStrength;
     int _edgeMode;
 }
+
+@synthesize frameCount = _frameCount;
+@synthesize avgZoom = _avgZoom;
+@synthesize maxHorizonErrorDeg = _maxHorizonErrorDeg;
+@synthesize valid = _valid;
 
 - (void)dealloc {
     if (_textureCache) {
