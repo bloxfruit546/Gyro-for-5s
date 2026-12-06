@@ -1,0 +1,69 @@
+{
+  "version": "horizoncam_v1.0.0",
+  "clips": [
+    {
+      "liuStabilityScore": 0.9997235784578979,
+      "jerkRms": 0.1272312461173953,
+      "accelDiscontinuityCount": 0,
+      "avgZoom": 1.155934061686198,
+      "maxHorizonErrorDeg": 0.0,
+      "clipName": "01_walking"
+    },
+    {
+      "liuStabilityScore": 0.8936249550107521,
+      "jerkRms": 14.725289417514556,
+      "accelDiscontinuityCount": 0,
+      "avgZoom": 1.2689565836588543,
+      "maxHorizonErrorDeg": 0.0,
+      "clipName": "02_running"
+    },
+    {
+      "liuStabilityScore": 0.9978521585847897,
+      "jerkRms": 2.652873853833804,
+      "accelDiscontinuityCount": 0,
+      "avgZoom": 1.4544620090060765,
+      "maxHorizonErrorDeg": 1.987846675914698e-15,
+      "clipName": "03_motorbike"
+    },
+    {
+      "liuStabilityScore": 0.9997814099278115,
+      "jerkRms": 3.1089503652173627,
+      "accelDiscontinuityCount": 0,
+      "avgZoom": 1.1811153564453125,
+      "maxHorizonErrorDeg": 0.0,
+      "clipName": "04_fast_pan"
+    },
+    {
+      "liuStabilityScore": 0.9743677577187921,
+      "jerkRms": 5.1711769266238,
+      "accelDiscontinuityCount": 0,
+      "avgZoom": 1.2047198893229167,
+      "maxHorizonErrorDeg": 0.0,
+      "clipName": "05_low_texture"
+    },
+    {
+      "liuStabilityScore": 0.9685475546914009,
+      "jerkRms": 3.5112392282560716,
+      "accelDiscontinuityCount": 0,
+      "avgZoom": 1.2192108154296875,
+      "maxHorizonErrorDeg": 0.0,
+      "clipName": "06_low_light"
+    },
+    {
+      "liuStabilityScore": 0.18936778761421882,
+      "jerkRms": 15.985999161881105,
+      "accelDiscontinuityCount": 0,
+      "avgZoom": 1.5866035970052081,
+      "maxHorizonErrorDeg": 6.212020862233431e-18,
+      "clipName": "07_barrel_roll_360"
+    },
+    {
+      "liuStabilityScore": 0.9521457433257241,
+      "jerkRms": 13.759537995765333,
+      "accelDiscontinuityCount": 0,
+      "avgZoom": 1.192341803656684,
+      "maxHorizonErrorDeg": 4.969616689786745e-17,
+      "clipName": "08_opengate_4x3_running"
+    }
+  ]
+}

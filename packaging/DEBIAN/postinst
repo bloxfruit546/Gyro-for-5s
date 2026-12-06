@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+if [ -x /usr/bin/uicache ]; then
+    /usr/bin/uicache -p /Applications/HorizonCam5s.app || /usr/bin/uicache || true
+fi
+exit 0
