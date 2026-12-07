@@ -123,8 +123,13 @@ def check_manifests_and_layout():
     if wf_dir.is_dir():
         wf_files = sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml")))
         if wf_files:
-            has_gzip_deb = any("dpkg-deb -Zgzip" in wf.read_text(encoding="utf-8") for wf in wf_files)
+            wf_texts = [wf.read_text(encoding="utf-8") for wf in wf_files]
+            has_gzip_deb = any("dpkg-deb -Zgzip" in txt for txt in wf_texts)
             assert has_gzip_deb, "At least one CI workflow must enforce dpkg-deb -Zgzip for iOS 12"
+            for wf, txt in zip(wf_files, wf_texts):
+                assert not ("-destination" in txt and "-arch " in txt), (
+                    f"{wf.name}: xcodebuild forbids combining -destination and -arch"
+                )
         else:
             print("[NOTE] No .yml/.yaml files in .github/workflows; skipping workflow dpkg-deb check")
     else:
