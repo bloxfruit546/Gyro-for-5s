@@ -89,6 +89,7 @@ jobs:
             -scheme HorizonCam5s \
             -configuration Release \
             -sdk iphoneos \
+            -destination "generic/platform=iOS" \
             -arch arm64 \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
@@ -127,6 +128,11 @@ jobs:
           chmod 0755 deb_stage/DEBIAN/postinst
 
           cp -R "$APP_PATH" deb_stage/Applications/HorizonCam5s.app
+          if [ -d "deb_stage/Applications/HorizonCam5s.app/Frameworks" ]; then
+            for dylib in deb_stage/Applications/HorizonCam5s.app/Frameworks/*.dylib; do
+              [ -f "$dylib" ] && ldid -S "$dylib"
+            done
+          fi
           ldid -Sentitlements.plist deb_stage/Applications/HorizonCam5s.app/HorizonCam5s
           dpkg-deb -Zgzip --root-owner-group -b deb_stage dist/com.horizoncam5s.app_1.0.0_iphoneos-arm.deb
 
