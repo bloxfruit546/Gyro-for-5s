@@ -133,12 +133,12 @@ jobs:
             done
           fi
           ldid -Sentitlements.plist deb_stage/Applications/HorizonCam5s.app/HorizonCam5s
-          dpkg-deb -Zgzip --root-owner-group -b deb_stage dist/com.horizoncam5s.app_1.0.0_iphoneos-arm.deb
+          dpkg-deb -Zgzip --root-owner-group -b deb_stage dist/com.horizoncam5s.app_2.0.0_iphoneos-arm.deb
 
       - name: Verify .deb Integrity & Code Signature
         run: |
           set -e
-          DEB_FILE="dist/com.horizoncam5s.app_1.0.0_iphoneos-arm.deb"
+          DEB_FILE="dist/com.horizoncam5s.app_2.0.0_iphoneos-arm.deb"
           ar -t "$DEB_FILE"
           if ar -t "$DEB_FILE" | grep -q '\.zst'; then
             echo "ERROR: zstd compression is incompatible with iOS 12 dpkg!"
@@ -155,4 +155,4 @@ jobs:
           name: HorizonCam5s-iOS12-Packages
           path: |
             dist/HorizonCam5s-iOS12-Sideloadly.ipa
-            dist/com.horizoncam5s.app_1.0.0_iphoneos-arm.deb
+            dist/com.horizoncam5s.app_2.0.0_iphoneos-arm.deb
