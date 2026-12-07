@@ -534,8 +534,8 @@ ConstrainedPathResult ConstrainedPathOptimizer::solve(
     const bool hasTightZoomLimit = (config.maxZoomCap > 1.001 && config.maxZoomCap <= 1.85);
     const double targetZ = hasTightZoomLimit ? config.maxZoomCap : 1.48;
     const double scaleW = static_cast<double>(outW) / static_cast<double>(inW);
-    const double halfW = (0.5 * static_cast<double>(inW)) / targetZ;
-    const double halfH = ((0.5 * static_cast<double>(outH)) / scaleW) / targetZ;
+    const double baseHalfW = 0.5 * static_cast<double>(inW);
+    const double baseHalfH = (0.5 * static_cast<double>(outH)) / scaleW;
     const double maxU = (0.5 * static_cast<double>(inW)) - 4.1;
     const double maxV = (0.5 * static_cast<double>(inH)) - 4.1;
     const double kMaxSwingRad = 24.45 * kDeg2Rad;
@@ -553,6 +553,15 @@ ConstrainedPathResult ConstrainedPathOptimizer::solve(
     for (size_t i = 0; i < n; ++i) {
         const double cosR = std::fabs(std::cos(rollTwistRad[i]));
         const double sinR = std::fabs(std::sin(rollTwistRad[i]));
+        const double zRollNeeded = std::max(
+            (baseHalfW * cosR + baseHalfH * sinR) / std::max(1.0, maxU),
+            (baseHalfW * sinR + baseHalfH * cosR) / std::max(1.0, maxV)
+        );
+        const double effZ = hasTightZoomLimit
+            ? std::min(2.35, std::max(targetZ, applyHorizon ? (zRollNeeded * 1.12) : targetZ))
+            : targetZ;
+        const double halfW = baseHalfW / effZ;
+        const double halfH = baseHalfH / effZ;
         const double maxUr = halfW * cosR + halfH * sinR;
         const double maxVr = halfW * sinR + halfH * cosR;
 
@@ -694,7 +703,7 @@ ConstrainedPathResult ConstrainedPathOptimizer::solve(
                 : 1.0;
 
             const double zReq = evalMaxSliceZoomForQuat(i, smoothQuats[i]);
-            const double effCap = std::max(checkZoomTarget, zTwistOnly + 0.002);
+            const double effCap = std::min(2.35, std::max(checkZoomTarget, applyHorizon ? (zTwistOnly * 1.08) : checkZoomTarget));
             if (zReq > effCap) {
                 anyViolation = true;
                 const double availExcess = std::max(1e-4, effCap - 1.0);

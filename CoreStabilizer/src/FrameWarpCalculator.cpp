@@ -323,7 +323,7 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
         for (size_t i = 0; i < n; ++i) {
             const auto shift = getShift(i);
             const double zReq = evalSliceZoom(i, adjustedSmooth[i], shift);
-            const double effFrameCap = std::min(2.35, std::max(effMaxZoom, zTwistFloor[i] * 1.015));
+            const double effFrameCap = std::min(2.35, std::max(effMaxZoom, zTwistFloor[i] * 1.08));
             if (zReq > effFrameCap) {
                 anyPull = true;
                 double lo = 0.0, hi = 1.0;
