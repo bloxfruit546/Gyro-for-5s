@@ -1,8 +1,8 @@
 import AVFoundation
+import CoreMedia
 import CoreMotion
 import CoreVideo
 import Foundation
-import MetalKit
 import UIKit
 
 protocol HCCameraControllerDelegate: AnyObject {
@@ -17,7 +17,9 @@ protocol HCCameraControllerDelegate: AnyObject {
         openGateActive: Bool,
         screenQuadrantDeg: Int32
     )
-    func cameraControllerDidFinishTake(_ take: HCRecordedTake?, savedToPhotos: Bool)
+    func cameraControllerDidBeginPostRender(totalDurationSec: Double)
+    func cameraControllerDidUpdatePostRender(progress: Double, doneFrames: Int, totalFrames: Int)
+    func cameraControllerDidFinishTake(_ take: HCRecordedTake?, savedToPhotos: Bool, avgZoom: Double, maxHorErrDeg: Double)
     func cameraControllerDidCapturePhoto(_ image: UIImage?, savedToPhotos: Bool)
 }
 
@@ -27,6 +29,7 @@ final class HCCameraController: NSObject {
     let session = AVCaptureSession()
     let stabilizerBridge: HCLiveStabilizerSessionBridge
     private let recorder: HCLookaheadRecorder
+    private let postProcessor = HCUltraPostProcessor()
 
     private let sessionQueue = DispatchQueue(label: "com.horizoncam5s.camera.session")
     private let videoQueue = DispatchQueue(label: "com.horizoncam5s.camera.video", qos: .userInteractive)
@@ -45,8 +48,6 @@ final class HCCameraController: NSObject {
     private let audioOutput = AVCaptureAudioDataOutput()
     private let motionManager = CMMotionManager()
 
-    weak var previewView: MTKView?
-
     private(set) var currentMode: HCCameraMode = .action
     private(set) var currentFormatOption: HCVideoFormatOption = .openGate4x3
     private(set) var currentPreset: HCActionPreset = .smoothDaily
@@ -55,7 +56,7 @@ final class HCCameraController: NSObject {
     private(set) var isTorchOn = false
     private(set) var isUsingFrontCamera = false
     private(set) var isAeAfLocked = false
-    private(set) var saveUltraSidecar = false
+    private(set) var autoRenderAfterStop = true
     private(set) var openGateActive = false
     private(set) var userZoomFactor: Double = 1.0
 
@@ -63,12 +64,15 @@ final class HCCameraController: NSObject {
     private var activeStabilizeParams = HCStabilizeParamsObjC()
     private let latestFrameLock = NSLock()
     private var latestPixelBuffer: CVPixelBuffer?
-    private var latestLumaAvg: Double = 0.45
-    private var shutterFrameCount = 0
     private var recordingStartWallTime: CFAbsoluteTime = 0
     private var telemetryTimer: DispatchSourceTimer?
     private var isImuRunning = false
-    private var screenQuadrantDeg: Int32 = 0
+    private var isPostRendering = false
+    private var screenQuadrantDeg: Int32 = 90
+
+    private let clockSyncLock = NSLock()
+    private var hostMinusUptimeOffsetSec: Double = 0.0
+    private var clockOffsetSampleCount: Int = 0
 
     override init() {
         let sc = HCSensorConfigObjC()
@@ -78,16 +82,18 @@ final class HCCameraController: NSObject {
         self.stabilizerBridge = HCLiveStabilizerSessionBridge(sensorConfig: sc, params: sp)
         self.recorder = HCLookaheadRecorder(bridge: self.stabilizerBridge)
         super.init()
+        refreshHostClockOffset()
     }
 
     func start() {
         sessionQueue.async { [weak self] in
-            self?.configureSessionIfNeeded()
-            if self?.session.isRunning == false {
-                self?.session.startRunning()
+            guard let self = self else { return }
+            self.configureSessionIfNeeded()
+            if !self.isPostRendering && !self.session.isRunning {
+                self.session.startRunning()
             }
-            self?.startImu()
-            self?.startTelemetry()
+            self.startImu()
+            self.startTelemetry()
         }
     }
 
@@ -103,7 +109,7 @@ final class HCCameraController: NSObject {
 
     func setCameraMode(_ mode: HCCameraMode) {
         sessionQueue.async { [weak self] in
-            guard let self = self, !self.recorder.isRecording else { return }
+            guard let self = self, !self.recorder.isRecording, !self.isPostRendering else { return }
             self.currentMode = mode
             switch mode {
             case .action:
@@ -174,6 +180,7 @@ final class HCCameraController: NSObject {
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
             preset.apply(to: self.activeStabilizeParams)
+            self.activeStabilizeParams.maxZoomCap = max(self.activeStabilizeParams.maxZoomCap, 1.38 * self.userZoomFactor)
             self.stabilizerBridge.updateParams(self.activeStabilizeParams)
         }
     }
@@ -181,7 +188,7 @@ final class HCCameraController: NSObject {
     func setShutterCap(_ cap: HCShutterCapOption) {
         currentShutterCap = cap
         sessionQueue.async { [weak self] in
-            self?.applyAdaptiveShutter(forceImmediate: true)
+            self?.applyShutterCap()
         }
     }
 
@@ -194,8 +201,12 @@ final class HCCameraController: NSObject {
         }
     }
 
-    func setSaveUltraSidecar(_ enabled: Bool) {
-        saveUltraSidecar = enabled
+    func setAutoRenderAfterStop(_ enabled: Bool) {
+        autoRenderAfterStop = enabled
+    }
+
+    func cancelActivePostRender() {
+        postProcessor.cancelCurrentRender()
     }
 
     func toggleTorch() -> Bool {
@@ -217,7 +228,7 @@ final class HCCameraController: NSObject {
 
     func flipCamera() {
         sessionQueue.async { [weak self] in
-            guard let self = self, !self.recorder.isRecording else { return }
+            guard let self = self, !self.recorder.isRecording, !self.isPostRendering else { return }
             self.isUsingFrontCamera.toggle()
             self.isTorchOn = false
             self.reconfigureCameraInput()
@@ -243,46 +254,87 @@ final class HCCameraController: NSObject {
         }
     }
 
-    func setExposureBias(_ biasEv: Float) {
-        sessionQueue.async { [weak self] in
-            guard let dev = self?.videoDevice else { return }
-            let clamped = max(dev.minExposureTargetBias, min(dev.maxExposureTargetBias, biasEv))
-            do {
-                try dev.lockForConfiguration()
-                dev.setExposureTargetBias(clamped, completionHandler: nil)
-                dev.unlockForConfiguration()
-            } catch {}
-        }
-    }
-
     func toggleRecordOrCapturePhoto() {
         if currentMode == .photo {
             captureCurrentStillPhoto()
             return
         }
         sessionQueue.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, !self.isPostRendering else { return }
             if self.recorder.isRecording {
-                self.recorder.stopRecording { [weak self] take in
-                    guard let self = self, let take = take else {
-                        self?.delegate?.cameraControllerDidFinishTake(nil, savedToPhotos: false)
+                self.recorder.stopRecording { [weak self] takeOpt in
+                    guard let self = self else { return }
+                    guard var take = takeOpt else {
+                        self.delegate?.cameraControllerDidFinishTake(nil, savedToPhotos: false, avgZoom: 1.0, maxHorErrDeg: 0.0)
                         return
                     }
-                    HCPhotosManager.saveVideoToPhotos(url: take.movURL) { saved in
-                        self.delegate?.cameraControllerDidFinishTake(take, savedToPhotos: saved)
+
+                    if !self.autoRenderAfterStop {
+                        HCLookaheadRecorder.pruneOldTakes(keepLatest: 3)
+                        HCPhotosManager.saveVideoToPhotos(url: take.rawMovURL) { saved in
+                            self.delegate?.cameraControllerDidFinishTake(take, savedToPhotos: saved, avgZoom: 1.0, maxHorErrDeg: 0.0)
+                        }
+                        return
                     }
+
+                    // Pause live camera preview while dedicating 100% of Apple A7 + Metal to Cinema Render
+                    self.isPostRendering = true
+                    self.sessionQueue.async { [weak self] in
+                        if self?.session.isRunning == true {
+                            self?.session.stopRunning()
+                        }
+                    }
+
+                    let renderParams = self.makeParamsSnapshot()
+                    DispatchQueue.main.async {
+                        self.delegate?.cameraControllerDidBeginPostRender(totalDurationSec: take.durationSec)
+                    }
+
+                    self.postProcessor.renderStabilizedTake(
+                        take,
+                        params: renderParams,
+                        saveToPhotos: true,
+                        progress: { [weak self] frac, done, total in
+                            self?.delegate?.cameraControllerDidUpdatePostRender(progress: frac, doneFrames: done, totalFrames: total)
+                        },
+                        completion: { [weak self] stabURL, saved, avgZoom, maxHorErr in
+                            guard let self = self else { return }
+                            let finishTake = { (finalTake: HCRecordedTake, didSave: Bool, z: Double, hErr: Double) in
+                                self.sessionQueue.async {
+                                    self.isPostRendering = false
+                                    if !self.session.isRunning {
+                                        self.session.startRunning()
+                                    }
+                                    DispatchQueue.main.async {
+                                        self.delegate?.cameraControllerDidFinishTake(finalTake, savedToPhotos: didSave, avgZoom: z, maxHorErrDeg: hErr)
+                                    }
+                                }
+                            }
+
+                            if let outURL = stabURL {
+                                take.stabilizedMovURL = outURL
+                                finishTake(take, saved, avgZoom, maxHorErr)
+                            } else {
+                                // Cancelled or fallback: preserve raw video to Photos so user never loses a shot
+                                HCPhotosManager.saveVideoToPhotos(url: take.rawMovURL) { rawSaved in
+                                    finishTake(take, rawSaved, 1.0, 0.0)
+                                }
+                            }
+                        }
+                    )
                 }
             } else {
+                self.refreshHostClockOffset()
                 self.recordingStartWallTime = CFAbsoluteTimeGetCurrent()
-                self.activeStabilizeParams.screenQuadrantDeg = self.screenQuadrantDeg
+                let quad = self.stabilizerBridge.detectedQuadrantDeg
+                self.screenQuadrantDeg = quad
+                self.activeStabilizeParams.screenQuadrantDeg = quad
                 self.stabilizerBridge.updateParams(self.activeStabilizeParams)
-                let xform = self.computeVideoTransform()
                 _ = self.recorder.startRecording(
                     sensorConfig: self.activeSensorConfig,
                     horizonMode: self.currentHorizonMode,
                     mode: self.currentMode,
-                    videoTransform: xform,
-                    saveUltraSidecar: self.saveUltraSidecar,
+                    quadrantDeg: quad,
                     hasAudio: (self.audioInput != nil)
                 )
             }
@@ -307,6 +359,22 @@ final class HCCameraController: NSObject {
                 }
             }
         }
+    }
+
+    private func makeParamsSnapshot() -> HCStabilizeParamsObjC {
+        let p = HCStabilizeParamsObjC()
+        p.smoothness = activeStabilizeParams.smoothness
+        p.velocityDamping = activeStabilizeParams.velocityDamping
+        p.maxZoomCap = activeStabilizeParams.maxZoomCap
+        p.autoBoostZoom = activeStabilizeParams.autoBoostZoom
+        p.rollingShutterCorrection = activeStabilizeParams.rollingShutterCorrection
+        p.horizonMode = currentHorizonMode
+        p.horizonAmount = activeStabilizeParams.horizonAmount
+        p.motoMode = activeStabilizeParams.motoMode
+        p.screenQuadrantDeg = screenQuadrantDeg
+        p.casSharpenStrength = activeStabilizeParams.casSharpenStrength
+        p.edgeFillMode = activeStabilizeParams.edgeFillMode
+        return p
     }
 
     // MARK: - Session Configuration
@@ -372,11 +440,11 @@ final class HCCameraController: NSObject {
         var chosenH: Int32 = 1080
         var usedOpenGate = false
 
-        // Safe 4:3 Open-Gate probe: only accept 4:3 video format >= 1280x960 supporting 30fps
+        // Safe 4:3 Open-Gate probe: strictly cap width <= 1920 and height <= 1440 (never select 5MP 2592x1936 still format on A7)
         if wantOpenGate {
             for fmt in dev.formats {
                 let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
-                let is4x3 = (dims.width * 3 == dims.height * 4) && dims.width >= 1280 && dims.width <= 2592
+                let is4x3 = (dims.width * 3 == dims.height * 4) && dims.width >= 1440 && dims.width <= 1920 && dims.height <= 1440
                 let supports30 = fmt.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 30.0 && $0.minFrameRate <= 30.0 }
                 let sub = CMFormatDescriptionGetMediaSubType(fmt.formatDescription)
                 if is4x3 && supports30 && sub == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
@@ -451,91 +519,74 @@ final class HCCameraController: NSObject {
         }
         activeSensorConfig = sc
         stabilizerBridge.updateSensorConfig(sc)
-        applyAdaptiveShutter(forceImmediate: true)
+        applyShutterCap()
     }
 
-    // MARK: - Adaptive Anti-Ghosting Shutter Priority
-    private func applyAdaptiveShutter(forceImmediate: Bool) {
+    // MARK: - Hardware-Native Shutter Cap (zero ISP stalls)
+    private func applyShutterCap() {
         guard !isAeAfLocked, let dev = videoDevice else { return }
         let capDenom = currentShutterCap.rawValue
-        guard capDenom > 0, currentMode.isVideoLike, dev.isExposureModeSupported(.custom) else {
-            do {
-                try dev.lockForConfiguration()
-                if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }
-                dev.activeMaxExposureDuration = .invalid
-                dev.unlockForConfiguration()
-            } catch {}
-            return
-        }
-
-        // Smoothly relax shutter ceiling in dim light so video never turns dark
-        let maxIso = dev.activeFormat.maxISO
-        let minIso = dev.activeFormat.minISO
-        let curIso = max(minIso, min(maxIso, dev.iso))
-        let darkFactor = (latestLumaAvg < 0.22 && curIso > maxIso * 0.80) ? 0.25 : 1.0
-        let effCapSec = (1.0 / Double(capDenom)) / darkFactor
-        let ceilingSec = min(1.0 / max(24.0, currentFormatOption.nominalFps), effCapSec)
-
-        let curDur = max(1.0 / 4000.0, CMTimeGetSeconds(dev.exposureDuration))
-        let lumaErrEv = log2(0.45 / max(0.03, min(0.95, latestLumaAvg)))
-        if !forceImmediate && abs(lumaErrEv) < 0.12 && dev.exposureMode == .custom && curDur <= ceilingSec {
-            return
-        }
-        let gain = pow(2.0, lumaErrEv * 0.35)
-        let evTotal = curDur * Double(curIso) * gain
-        let newDur: Double
-        let newIso: Float
-        if evTotal <= ceilingSec * Double(minIso) {
-            newIso = minIso
-            newDur = max(1.0 / 4000.0, min(ceilingSec, evTotal / Double(minIso)))
-        } else {
-            newDur = ceilingSec
-            newIso = min(maxIso, max(minIso, Float(evTotal / ceilingSec)))
-        }
-
         do {
             try dev.lockForConfiguration()
-            dev.setExposureModeCustom(duration: CMTimeMakeWithSeconds(newDur, preferredTimescale: 1_000_000), iso: newIso, completionHandler: nil)
+            if dev.isExposureModeSupported(.continuousAutoExposure) {
+                dev.exposureMode = .continuousAutoExposure
+            }
+            if capDenom > 0 && currentMode.isVideoLike {
+                dev.activeMaxExposureDuration = CMTime(value: 1, timescale: CMTimeScale(capDenom))
+            } else {
+                dev.activeMaxExposureDuration = .invalid
+            }
             dev.unlockForConfiguration()
         } catch {}
     }
 
-    private func computeVideoTransform() -> CGAffineTransform {
-        switch screenQuadrantDeg {
-        case 90: return CGAffineTransform(rotationAngle: .pi / 2.0)
-        case 270: return CGAffineTransform(rotationAngle: -.pi / 2.0)
-        case 180: return CGAffineTransform(rotationAngle: .pi)
-        default: return .identity
+    // MARK: - CoreMotion 200Hz IMU & Host Clock Sync
+    private func refreshHostClockOffset() {
+        let hostNow = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))
+        let uptimeNow = ProcessInfo.processInfo.systemUptime
+        let sample = hostNow - uptimeNow
+        clockSyncLock.lock()
+        if clockOffsetSampleCount == 0 || abs(sample - hostMinusUptimeOffsetSec) > 0.05 {
+            hostMinusUptimeOffsetSec = sample
+        } else {
+            hostMinusUptimeOffsetSec = 0.85 * hostMinusUptimeOffsetSec + 0.15 * sample
         }
+        clockOffsetSampleCount += 1
+        clockSyncLock.unlock()
     }
 
-    // MARK: - CoreMotion IMU & Telemetry
+    private func alignImuTimestampToHost(_ rawUptimeTs: Double) -> Double {
+        clockSyncLock.lock()
+        let off = hostMinusUptimeOffsetSec
+        clockSyncLock.unlock()
+        return rawUptimeTs + off
+    }
+
     private func startImu() {
         guard !isImuRunning else { return }
         isImuRunning = true
-        motionManager.gyroUpdateInterval = 1.0 / 120.0
-        motionManager.accelerometerUpdateInterval = 1.0 / 120.0
+        refreshHostClockOffset()
+        motionManager.gyroUpdateInterval = 1.0 / 200.0
+        motionManager.accelerometerUpdateInterval = 1.0 / 200.0
 
         if motionManager.isGyroAvailable {
             motionManager.startGyroUpdates(to: motionQueue) { [weak self] data, err in
                 guard let self = self, let d = data, err == nil else { return }
-                self.stabilizerBridge.pushGyroTimestamp(d.timestamp, gx: d.rotationRate.x, gy: d.rotationRate.y, gz: d.rotationRate.z)
+                let ts = self.alignImuTimestampToHost(d.timestamp)
+                self.stabilizerBridge.pushGyroTimestamp(ts, gx: d.rotationRate.x, gy: d.rotationRate.y, gz: d.rotationRate.z)
                 if self.recorder.isRecording {
-                    self.recorder.pushImuGyro(timestampSec: d.timestamp, gx: d.rotationRate.x, gy: d.rotationRate.y, gz: d.rotationRate.z)
+                    self.recorder.pushImuGyro(timestampSec: ts, gx: d.rotationRate.x, gy: d.rotationRate.y, gz: d.rotationRate.z)
                 }
             }
         }
         if motionManager.isAccelerometerAvailable {
             motionManager.startAccelerometerUpdates(to: motionQueue) { [weak self] data, err in
                 guard let self = self, let d = data, err == nil else { return }
-                self.stabilizerBridge.pushAccelTimestamp(d.timestamp, ax: d.acceleration.x, ay: d.acceleration.y, az: d.acceleration.z)
-                if abs(d.acceleration.y) >= abs(d.acceleration.x) {
-                    self.screenQuadrantDeg = (d.acceleration.y < 0.0) ? 90 : 270
-                } else {
-                    self.screenQuadrantDeg = (d.acceleration.x < 0.0) ? 0 : 180
-                }
+                let ts = self.alignImuTimestampToHost(d.timestamp)
+                self.stabilizerBridge.pushAccelTimestamp(ts, ax: d.acceleration.x, ay: d.acceleration.y, az: d.acceleration.z)
+                self.screenQuadrantDeg = self.stabilizerBridge.detectedQuadrantDeg
                 if self.recorder.isRecording {
-                    self.recorder.pushImuAccel(timestampSec: d.timestamp, ax: d.acceleration.x, ay: d.acceleration.y, az: d.acceleration.z)
+                    self.recorder.pushImuAccel(timestampSec: ts, ax: d.acceleration.x, ay: d.acceleration.y, az: d.acceleration.z)
                 }
             }
         }
@@ -552,10 +603,12 @@ final class HCCameraController: NSObject {
     private func startTelemetry() {
         stopTelemetry()
         let t = DispatchSource.makeTimerSource(queue: sessionQueue)
-        t.schedule(deadline: .now() + 0.2, repeating: 0.20)
+        t.schedule(deadline: .now() + 0.12, repeating: 0.12)
         t.setEventHandler { [weak self] in
             guard let self = self else { return }
-            self.applyAdaptiveShutter(forceImmediate: false)
+            let hostNow = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))
+            self.stabilizerBridge.refreshTelemetry(forTimestamp: hostNow)
+
             let iso = self.videoDevice?.iso ?? 100
             let expSec = self.videoDevice.map { CMTimeGetSeconds($0.exposureDuration) } ?? (1.0 / 60.0)
             let denom = max(1, Int(round(1.0 / max(1e-4, expSec))))
@@ -565,7 +618,9 @@ final class HCCameraController: NSObject {
             let rec = self.recorder.isRecording
             let dur = rec ? max(0.0, CFAbsoluteTimeGetCurrent() - self.recordingStartWallTime) : 0.0
             let og = self.openGateActive
-            let quad = self.screenQuadrantDeg
+            let quad = self.stabilizerBridge.detectedQuadrantDeg
+            self.screenQuadrantDeg = quad
+
             DispatchQueue.main.async {
                 self.delegate?.cameraControllerDidUpdateTelemetry(
                     iso: iso, exposureDenom: denom, horizonRollDeg: roll,
@@ -588,54 +643,46 @@ final class HCCameraController: NSObject {
 extension HCCameraController: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         if output === audioOutput {
-            recorder.enqueueAudioSample(sampleBuffer)
+            if recorder.isRecording {
+                recorder.enqueueAudioSample(sampleBuffer)
+            }
             return
         }
-        guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        latestFrameLock.lock()
-        latestPixelBuffer = pb
-        latestFrameLock.unlock()
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        let ptsSec = CMTimeGetSeconds(pts)
-        let expSec = videoDevice.map { Float(CMTimeGetSeconds($0.exposureDuration)) } ?? 0.005
-        let iso = videoDevice?.iso ?? 100.0
-        let frameMidSec = ptsSec + 0.5 * Double(expSec) + 0.5 * activeSensorConfig.readoutTimeSec
 
-        shutterFrameCount += 1
-        if shutterFrameCount % 6 == 0 {
-            latestLumaAvg = Self.estimateCenterLuma(pb)
+        if currentMode == .photo, let pb = CMSampleBufferGetImageBuffer(sampleBuffer) {
+            latestFrameLock.lock()
+            latestPixelBuffer = pb
+            latestFrameLock.unlock()
+            return
         }
 
-        if let mtkView = previewView {
-            _ = stabilizerBridge.renderLivePreviewPixelBuffer(pb, frameMidTime: frameMidSec, in: mtkView)
+        guard recorder.isRecording else { return }
+
+        if let pb = CMSampleBufferGetImageBuffer(sampleBuffer) {
+            latestFrameLock.lock()
+            latestPixelBuffer = pb
+            latestFrameLock.unlock()
         }
 
-        if recorder.isRecording {
-            recorder.enqueueVideoFrame(pixelBuffer: pb, pts: pts, frameMidSec: frameMidSec, exposureSec: expSec, iso: iso)
-        }
+        let ptsSec = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+        let (expSec, iso) = Self.extractExifExposureAndIso(from: sampleBuffer, fallbackDevice: videoDevice)
+        recorder.enqueueVideoSample(sampleBuffer, ptsSec: ptsSec, exposureSec: expSec, iso: iso)
     }
 
-    private static func estimateCenterLuma(_ pb: CVPixelBuffer) -> Double {
-        CVPixelBufferLockBaseAddress(pb, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddressOfPlane(pb, 0) else { return 0.45 }
-        let w = CVPixelBufferGetWidthOfPlane(pb, 0)
-        let h = CVPixelBufferGetHeightOfPlane(pb, 0)
-        let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
-        let ptr = base.assumingMemoryBound(to: UInt8.self)
-        var sum = 0.0
-        var cnt = 0.0
-        var y = h / 4
-        while y < (h * 3) / 4 {
-            let row = ptr + y * stride
-            var x = w / 4
-            while x < (w * 3) / 4 {
-                sum += Double(row[x])
-                cnt += 1.0
-                x += 24
+    private static func extractExifExposureAndIso(
+        from sampleBuffer: CMSampleBuffer,
+        fallbackDevice: AVCaptureDevice?
+    ) -> (Float, Float) {
+        var expSec: Float = fallbackDevice.map { Float(CMTimeGetSeconds($0.exposureDuration)) } ?? 0.005
+        var iso: Float = fallbackDevice?.iso ?? 100.0
+        if let exif = CMGetAttachment(sampleBuffer, key: "{Exif}" as CFString, attachmentModeOut: nil) as? [String: Any] {
+            if let et = exif["ExposureTime"] as? NSNumber {
+                expSec = max(1e-5, et.floatValue)
             }
-            y += 24
+            if let isos = exif["ISOSpeedRatings"] as? [NSNumber], let first = isos.first {
+                iso = max(25.0, first.floatValue)
+            }
         }
-        return cnt > 0 ? (sum / (cnt * 255.0)) : 0.45
+        return (expSec, iso)
     }
 }

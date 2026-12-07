@@ -46,6 +46,10 @@ typedef NS_ENUM(NSInteger, HCHorizonLockModeObjC) {
 @property (nonatomic, readonly, nullable) id<MTLDevice> metalDevice;
 @property (nonatomic, readonly) double currentHorizonRollDeg;
 @property (nonatomic, readonly) double currentZoomUsed;
+@property (nonatomic, readonly) int detectedQuadrantDeg;
+@property (nonatomic, readonly) double currentBiasX;
+@property (nonatomic, readonly) double currentBiasY;
+@property (nonatomic, readonly) double currentBiasZ;
 
 - (instancetype)initWithSensorConfig:(HCSensorConfigObjC *)sensorConfig
                               params:(HCStabilizeParamsObjC *)params;
@@ -56,6 +60,10 @@ typedef NS_ENUM(NSInteger, HCHorizonLockModeObjC) {
 
 - (void)pushGyroTimestamp:(double)timestampSec gx:(double)gx gy:(double)gy gz:(double)gz;
 - (void)pushAccelTimestamp:(double)timestampSec ax:(double)ax ay:(double)ay az:(double)az;
+
+/// Lightweight IMU-only telemetry refresh (zero Metal/GPU work)
+- (void)refreshTelemetryForTimestamp:(double)timestampSec
+    NS_SWIFT_NAME(refreshTelemetry(forTimestamp:));
 
 /// Render live stabilized + horizon-locked preview into MTKView drawable
 - (BOOL)renderLivePreviewPixelBuffer:(CVPixelBufferRef)srcPB
@@ -75,6 +83,14 @@ typedef NS_ENUM(NSInteger, HCHorizonLockModeObjC) {
 
 @interface HCSidecarWriterObjC : NSObject
 - (BOOL)openAtPath:(NSString *)path sensorConfig:(HCSensorConfigObjC *)sensorConfig horizonMode:(HCHorizonLockModeObjC)horizonMode;
+- (BOOL)openAtPath:(NSString *)path
+      sensorConfig:(HCSensorConfigObjC *)sensorConfig
+       horizonMode:(HCHorizonLockModeObjC)horizonMode
+       quadrantDeg:(int)quadrantDeg
+             biasX:(double)biasX
+             biasY:(double)biasY
+             biasZ:(double)biasZ
+    NS_SWIFT_NAME(open(atPath:sensorConfig:horizonMode:quadrantDeg:biasX:biasY:biasZ:));
 - (BOOL)writeGyroTimestamp:(double)ts gx:(double)gx gy:(double)gy gz:(double)gz;
 - (BOOL)writeAccelTimestamp:(double)ts ax:(double)ax ay:(double)ay az:(double)az;
 - (BOOL)writeFrameIndex:(uint32_t)idx ptsSec:(double)pts exposureSec:(float)expSec iso:(float)iso;
@@ -85,10 +101,17 @@ typedef NS_ENUM(NSInteger, HCHorizonLockModeObjC) {
 @property (nonatomic, readonly) NSUInteger frameCount;
 @property (nonatomic, readonly) double avgZoom;
 @property (nonatomic, readonly) double maxHorizonErrorDeg;
+@property (nonatomic, readonly) uint32_t outWidth;
+@property (nonatomic, readonly) uint32_t outHeight;
+@property (nonatomic, readonly) double nominalFps;
+@property (nonatomic, readonly) int recordedQuadrantDeg;
+@property (nonatomic, readonly) HCHorizonLockModeObjC recordedHorizonMode;
 @property (nonatomic, readonly) BOOL valid;
 
-- (BOOL)prepareWithSidecarPath:(NSString *)sidecarPath params:(HCStabilizeParamsObjC *)params;
-- (BOOL)warpPixelBuffer:(CVPixelBufferRef)srcPB into:(CVPixelBufferRef)dstPB frameIndex:(NSUInteger)frameIndex;
+- (BOOL)prepareWithSidecarPath:(NSString *)sidecarPath params:(HCStabilizeParamsObjC *)params
+    NS_SWIFT_NAME(prepare(withSidecarPath:params:));
+- (BOOL)warpPixelBuffer:(CVPixelBufferRef)srcPB into:(CVPixelBufferRef)dstPB frameIndex:(NSUInteger)frameIndex
+    NS_SWIFT_NAME(warpPixelBuffer(_:into:frameIndex:));
 - (void)flushTextureCache;
 @end
 

@@ -4,19 +4,19 @@ protocol HCQuickDrawerDelegate: AnyObject {
     func drawerDidSelectPreset(_ preset: HCActionPreset)
     func drawerDidSelectShutterCap(_ cap: HCShutterCapOption)
     func drawerDidToggleGrid(_ enabled: Bool)
-    func drawerDidToggleUltraSidecar(_ enabled: Bool)
+    func drawerDidToggleAutoRender(_ enabled: Bool)
 }
 
 final class HCQuickDrawerView: UIView {
     weak var delegate: HCQuickDrawerDelegate?
 
-    private let presetControl = UISegmentedControl(items: ["Daily", "Run", "Moto POV"])
+    private let presetControl = UISegmentedControl(items: ["Daily", "Run", "Moto", "Cinema"])
     private let shutterControl = UISegmentedControl(items: ["Auto", "1/200", "1/400"])
     private let gridButton = UIButton(type: .system)
-    private let ultraButton = UIButton(type: .system)
+    private let autoRenderButton = UIButton(type: .system)
 
     private var isGridOn = true
-    private var isUltraMetaOn = false
+    private var isAutoRenderOn = true
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -50,18 +50,18 @@ final class HCQuickDrawerView: UIView {
         gridButton.layer.cornerRadius = 6
         gridButton.addTarget(self, action: #selector(handleGrid), for: .touchUpInside)
 
-        ultraButton.translatesAutoresizingMaskIntoConstraints = false
-        ultraButton.setTitle("Ultra Meta: OFF", for: .normal)
-        ultraButton.titleLabel?.font = UIFont.systemFont(ofSize: 10.5, weight: .bold)
-        ultraButton.setTitleColor(.white, for: .normal)
-        ultraButton.backgroundColor = UIColor(white: 0.16, alpha: 0.9)
-        ultraButton.layer.cornerRadius = 6
-        ultraButton.addTarget(self, action: #selector(handleUltra), for: .touchUpInside)
+        autoRenderButton.translatesAutoresizingMaskIntoConstraints = false
+        autoRenderButton.setTitle("Auto Render: ON", for: .normal)
+        autoRenderButton.titleLabel?.font = UIFont.systemFont(ofSize: 10.0, weight: .bold)
+        autoRenderButton.setTitleColor(yellow, for: .normal)
+        autoRenderButton.backgroundColor = UIColor(white: 0.16, alpha: 0.9)
+        autoRenderButton.layer.cornerRadius = 6
+        autoRenderButton.addTarget(self, action: #selector(handleAutoRender), for: .touchUpInside)
 
         addSubview(presetControl)
         addSubview(shutterControl)
         addSubview(gridButton)
-        addSubview(ultraButton)
+        addSubview(autoRenderButton)
 
         NSLayoutConstraint.activate([
             presetControl.topAnchor.constraint(equalTo: topAnchor, constant: 8),
@@ -71,18 +71,18 @@ final class HCQuickDrawerView: UIView {
 
             shutterControl.topAnchor.constraint(equalTo: presetControl.bottomAnchor, constant: 6),
             shutterControl.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            shutterControl.widthAnchor.constraint(equalToConstant: 146),
+            shutterControl.widthAnchor.constraint(equalToConstant: 140),
             shutterControl.heightAnchor.constraint(equalToConstant: 24),
 
             gridButton.centerYAnchor.constraint(equalTo: shutterControl.centerYAnchor),
             gridButton.leadingAnchor.constraint(equalTo: shutterControl.trailingAnchor, constant: 6),
             gridButton.heightAnchor.constraint(equalToConstant: 24),
 
-            ultraButton.centerYAnchor.constraint(equalTo: shutterControl.centerYAnchor),
-            ultraButton.leadingAnchor.constraint(equalTo: gridButton.trailingAnchor, constant: 6),
-            ultraButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            ultraButton.widthAnchor.constraint(equalTo: gridButton.widthAnchor, multiplier: 1.25),
-            ultraButton.heightAnchor.constraint(equalToConstant: 24)
+            autoRenderButton.centerYAnchor.constraint(equalTo: shutterControl.centerYAnchor),
+            autoRenderButton.leadingAnchor.constraint(equalTo: gridButton.trailingAnchor, constant: 6),
+            autoRenderButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            autoRenderButton.widthAnchor.constraint(equalTo: gridButton.widthAnchor, multiplier: 1.35),
+            autoRenderButton.heightAnchor.constraint(equalToConstant: 24)
         ])
     }
 
@@ -106,11 +106,11 @@ final class HCQuickDrawerView: UIView {
         delegate?.drawerDidToggleGrid(isGridOn)
     }
 
-    @objc private func handleUltra() {
-        isUltraMetaOn.toggle()
+    @objc private func handleAutoRender() {
+        isAutoRenderOn.toggle()
         let yellow = UIColor(red: 1.0, green: 0.84, blue: 0.04, alpha: 1.0)
-        ultraButton.setTitle(isUltraMetaOn ? "Ultra Meta: ON" : "Ultra Meta: OFF", for: .normal)
-        ultraButton.setTitleColor(isUltraMetaOn ? yellow : .white, for: .normal)
-        delegate?.drawerDidToggleUltraSidecar(isUltraMetaOn)
+        autoRenderButton.setTitle(isAutoRenderOn ? "Auto Render: ON" : "Render: Manual", for: .normal)
+        autoRenderButton.setTitleColor(isAutoRenderOn ? yellow : .white, for: .normal)
+        delegate?.drawerDidToggleAutoRender(isAutoRenderOn)
     }
 }

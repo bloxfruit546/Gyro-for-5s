@@ -119,6 +119,26 @@ def check_manifests_and_layout():
             f"{swift_file.relative_to(ROOT)} must use 'in:' instead of 'inView:' for renderLivePreviewPixelBuffer"
         )
 
+    # v2.0.0 Zero-Stutter & Post-Render Architecture Guards
+    cam_ctrl_txt = (ROOT / "App" / "Camera" / "HCCameraController.swift").read_text(encoding="utf-8")
+    cam_vc_txt = (ROOT / "App" / "UI" / "HCCameraViewController.swift").read_text(encoding="utf-8")
+    post_txt = (ROOT / "App" / "Stabilizer" / "HCUltraPostProcessor.swift").read_text(encoding="utf-8")
+    assert "AVCaptureVideoPreviewLayer" in cam_vc_txt, "HCCameraViewController must use AVCaptureVideoPreviewLayer"
+    assert "renderLivePreviewPixelBuffer" not in cam_ctrl_txt, "HCCameraController must not run Metal warp on live camera frames"
+    assert "setExposureModeCustom" not in cam_ctrl_txt, "HCCameraController must use activeMaxExposureDuration instead of setExposureModeCustom"
+    assert "activeMaxExposureDuration" in cam_ctrl_txt, "HCCameraController must configure activeMaxExposureDuration"
+    assert "dims.width <= 1920" in cam_ctrl_txt, "HCCameraController must cap 4:3 Open-Gate width <= 1920"
+    assert ".audio" in post_txt and "requestMediaDataWhenReady" in post_txt, (
+        "HCUltraPostProcessor must support AAC audio passthrough with requestMediaDataWhenReady"
+    )
+
+    deb_ctrl_bytes = (ROOT / "packaging" / "DEBIAN" / "control").read_bytes()
+    assert b"\r" not in deb_ctrl_bytes, "packaging/DEBIAN/control must use pure LF line endings"
+    deb_ctrl_txt = deb_ctrl_bytes.decode("utf-8")
+    deb_ver_match = re.search(r"^Version:\s*(\S+)", deb_ctrl_txt, re.MULTILINE)
+    assert deb_ver_match, "Missing Version in packaging/DEBIAN/control"
+    deb_ver = deb_ver_match.group(1)
+
     wf_dir = ROOT / ".github" / "workflows"
     if wf_dir.is_dir():
         wf_files = sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml")))
@@ -126,6 +146,8 @@ def check_manifests_and_layout():
             wf_texts = [wf.read_text(encoding="utf-8") for wf in wf_files]
             has_gzip_deb = any("dpkg-deb -Zgzip" in txt for txt in wf_texts)
             assert has_gzip_deb, "At least one CI workflow must enforce dpkg-deb -Zgzip for iOS 12"
+            has_matching_deb_ver = any(f"com.horizoncam5s.app_{deb_ver}_iphoneos-arm.deb" in txt for txt in wf_texts)
+            assert has_matching_deb_ver, f"CI workflow must package com.horizoncam5s.app_{deb_ver}_iphoneos-arm.deb"
             for wf, txt in zip(wf_files, wf_texts):
                 assert not ("-destination" in txt and "-arch " in txt), (
                     f"{wf.name}: xcodebuild forbids combining -destination and -arch"

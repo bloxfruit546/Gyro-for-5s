@@ -1,18 +1,220 @@
-import MetalKit
+import AVFoundation
 import UIKit
+
+private final class HCCameraPreviewView: UIView {
+    override class var layerClass: AnyClass {
+        return AVCaptureVideoPreviewLayer.self
+    }
+
+    var previewLayer: AVCaptureVideoPreviewLayer {
+        return layer as! AVCaptureVideoPreviewLayer
+    }
+}
+
+private final class HCHorizonGuideOverlayView: UIView {
+    private let frameGuideLayer = CAShapeLayer()
+    private let horizonBarLayer = CAShapeLayer()
+    private let centerReticleLayer = CAShapeLayer()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+
+        frameGuideLayer.fillColor = UIColor.clear.cgColor
+        frameGuideLayer.strokeColor = UIColor(white: 1.0, alpha: 0.22).cgColor
+        frameGuideLayer.lineWidth = 1.0
+        frameGuideLayer.lineDashPattern = [4, 4]
+        layer.addSublayer(frameGuideLayer)
+
+        horizonBarLayer.fillColor = UIColor.clear.cgColor
+        horizonBarLayer.strokeColor = UIColor(red: 1.0, green: 0.84, blue: 0.04, alpha: 0.92).cgColor
+        horizonBarLayer.lineWidth = 2.0
+        horizonBarLayer.lineCap = .round
+        layer.addSublayer(horizonBarLayer)
+
+        centerReticleLayer.fillColor = UIColor.clear.cgColor
+        centerReticleLayer.strokeColor = UIColor(white: 1.0, alpha: 0.65).cgColor
+        centerReticleLayer.lineWidth = 1.4
+        layer.addSublayer(centerReticleLayer)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let cx = bounds.midX
+        let cy = bounds.midY
+
+        let insetRect = bounds.insetBy(dx: bounds.width * 0.12, dy: bounds.height * 0.18)
+        frameGuideLayer.path = UIBezierPath(roundedRect: insetRect, cornerRadius: 8).cgPath
+
+        horizonBarLayer.bounds = CGRect(x: -54, y: -12, width: 108, height: 24)
+        horizonBarLayer.position = CGPoint(x: cx, y: cy)
+        let hp = UIBezierPath()
+        hp.move(to: CGPoint(x: -48, y: 0))
+        hp.addLine(to: CGPoint(x: -14, y: 0))
+        hp.move(to: CGPoint(x: 14, y: 0))
+        hp.addLine(to: CGPoint(x: 48, y: 0))
+        horizonBarLayer.path = hp.cgPath
+
+        centerReticleLayer.bounds = CGRect(x: -10, y: -10, width: 20, height: 20)
+        centerReticleLayer.position = CGPoint(x: cx, y: cy)
+        let cp = UIBezierPath()
+        cp.move(to: CGPoint(x: -8, y: 0))
+        cp.addLine(to: CGPoint(x: 8, y: 0))
+        cp.move(to: CGPoint(x: 0, y: -5))
+        cp.addLine(to: CGPoint(x: 0, y: 5))
+        centerReticleLayer.path = cp.cgPath
+    }
+
+    func update(rollDeg: Double, horizonMode: HCHorizonLockModeObjC) {
+        let active = (horizonMode != .off)
+        horizonBarLayer.isHidden = !active
+        frameGuideLayer.isHidden = !active
+        guard active else { return }
+
+        let rad = CGFloat(-rollDeg * Double.pi / 180.0)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        horizonBarLayer.setAffineTransform(CGAffineTransform(rotationAngle: rad))
+        let isLevel = abs(rollDeg) < 1.2
+        horizonBarLayer.strokeColor = isLevel
+            ? UIColor(red: 1.0, green: 0.84, blue: 0.04, alpha: 0.96).cgColor
+            : UIColor(white: 1.0, alpha: 0.85).cgColor
+        CATransaction.commit()
+    }
+}
+
+private final class HCPostRenderOverlayView: UIView {
+    var onCancel: (() -> Void)?
+
+    private let cardView: UIView = {
+        let v = UIView()
+        v.translatesAutoresizingMaskIntoConstraints = false
+        v.backgroundColor = UIColor(white: 0.08, alpha: 0.94)
+        v.layer.cornerRadius = 14
+        v.layer.borderWidth = 1.0
+        v.layer.borderColor = UIColor(white: 1.0, alpha: 0.16).cgColor
+        return v
+    }()
+
+    private let titleLabel: UILabel = {
+        let l = UILabel()
+        l.translatesAutoresizingMaskIntoConstraints = false
+        l.text = "RENDERING STABILIZATION"
+        l.font = UIFont.systemFont(ofSize: 12, weight: .heavy)
+        l.textColor = UIColor(red: 1.0, green: 0.84, blue: 0.04, alpha: 1.0)
+        l.textAlignment = .center
+        return l
+    }()
+
+    private let detailLabel: UILabel = {
+        let l = UILabel()
+        l.translatesAutoresizingMaskIntoConstraints = false
+        l.text = "Preparing 6D VQF + 33x65 Metal Warp..."
+        l.font = UIFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        l.textColor = .white
+        l.textAlignment = .center
+        return l
+    }()
+
+    private let progressBar: UIProgressView = {
+        let p = UIProgressView(progressViewStyle: .default)
+        p.translatesAutoresizingMaskIntoConstraints = false
+        p.progressTintColor = UIColor(red: 1.0, green: 0.84, blue: 0.04, alpha: 1.0)
+        p.trackTintColor = UIColor(white: 1.0, alpha: 0.20)
+        return p
+    }()
+
+    private let cancelButton: UIButton = {
+        let b = UIButton(type: .system)
+        b.translatesAutoresizingMaskIntoConstraints = false
+        b.setTitle("Cancel (Keep Raw)", for: .normal)
+        b.setTitleColor(.white, for: .normal)
+        b.titleLabel?.font = UIFont.systemFont(ofSize: 12, weight: .bold)
+        b.backgroundColor = UIColor(white: 0.22, alpha: 1.0)
+        b.layer.cornerRadius = 8
+        return b
+    }()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = UIColor(white: 0.0, alpha: 0.68)
+        isHidden = true
+
+        addSubview(cardView)
+        cardView.addSubview(titleLabel)
+        cardView.addSubview(detailLabel)
+        cardView.addSubview(progressBar)
+        cardView.addSubview(cancelButton)
+
+        cancelButton.addTarget(self, action: #selector(handleCancel), for: .touchUpInside)
+
+        NSLayoutConstraint.activate([
+            cardView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            cardView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            cardView.widthAnchor.constraint(equalToConstant: 268),
+
+            titleLabel.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 16),
+            titleLabel.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 12),
+            titleLabel.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -12),
+
+            detailLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 8),
+            detailLabel.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 12),
+            detailLabel.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -12),
+
+            progressBar.topAnchor.constraint(equalTo: detailLabel.bottomAnchor, constant: 12),
+            progressBar.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 16),
+            progressBar.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -16),
+
+            cancelButton.topAnchor.constraint(equalTo: progressBar.bottomAnchor, constant: 14),
+            cancelButton.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 32),
+            cancelButton.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -32),
+            cancelButton.heightAnchor.constraint(equalToConstant: 34),
+            cancelButton.bottomAnchor.constraint(equalTo: cardView.bottomAnchor, constant: -14)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func showStart(durationSec: Double) {
+        progressBar.progress = 0.0
+        detailLabel.text = String(format: "Solving full-clip (%.1fs)...", durationSec)
+        isHidden = false
+    }
+
+    func update(progress: Double, doneFrames: Int, totalFrames: Int) {
+        progressBar.progress = Float(progress)
+        detailLabel.text = String(format: "%d%%  (%d / %d frames)", Int(progress * 100.0), doneFrames, totalFrames)
+    }
+
+    func hideOverlay() {
+        isHidden = true
+    }
+
+    @objc private func handleCancel() {
+        detailLabel.text = "Cancelling & saving raw..."
+        onCancel?()
+    }
+}
 
 final class HCCameraViewController: UIViewController {
     private let camera = HCCameraController()
 
-    private let mtkView: MTKView = {
-        let v = MTKView()
+    private let previewView: HCCameraPreviewView = {
+        let v = HCCameraPreviewView()
         v.translatesAutoresizingMaskIntoConstraints = false
         v.backgroundColor = .black
-        v.framebufferOnly = true
-        v.isPaused = true
-        v.enableSetNeedsDisplay = false
         return v
     }()
+
+    private let horizonGuide = HCHorizonGuideOverlayView()
+    private let postRenderOverlay = HCPostRenderOverlayView()
 
     private let topBar = HCTopControlBar()
     private let quickDrawer = HCQuickDrawerView()
@@ -67,14 +269,6 @@ final class HCCameraViewController: UIViewController {
     private let zoomBar = UIStackView()
     private var zoomButtons: [UIButton] = []
 
-    private let horizonCrosshair: UIView = {
-        let v = UIView()
-        v.translatesAutoresizingMaskIntoConstraints = false
-        v.backgroundColor = UIColor(red: 1.0, green: 0.84, blue: 0.04, alpha: 0.85)
-        v.isUserInteractionEnabled = false
-        return v
-    }()
-
     private let focusReticle: UIView = {
         let v = UIView(frame: CGRect(x: 0, y: 0, width: 64, height: 64))
         v.layer.borderColor = UIColor(red: 1.0, green: 0.84, blue: 0.04, alpha: 1.0).cgColor
@@ -107,7 +301,7 @@ final class HCCameraViewController: UIViewController {
         l.textAlignment = .center
         l.layer.cornerRadius = 8
         l.clipsToBounds = true
-        l.text = "VQF 360° · 4:3 · 1.0x"
+        l.text = "200Hz VQF · Post-Render · 1.0x"
         return l
     }()
 
@@ -122,9 +316,17 @@ final class HCCameraViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
-        mtkView.device = camera.stabilizerBridge.metalDevice
-        camera.previewView = mtkView
+
+        previewView.previewLayer.session = camera.session
+        previewView.previewLayer.videoGravity = .resizeAspectFill
+        if let conn = previewView.previewLayer.connection, conn.isVideoOrientationSupported {
+            conn.videoOrientation = .portrait
+        }
+
         camera.delegate = self
+        postRenderOverlay.onCancel = { [weak self] in
+            self?.camera.cancelActivePostRender()
+        }
 
         setupLayout()
         setupGestures()
@@ -144,6 +346,8 @@ final class HCCameraViewController: UIViewController {
     }
 
     private func setupLayout() {
+        horizonGuide.translatesAutoresizingMaskIntoConstraints = false
+        postRenderOverlay.translatesAutoresizingMaskIntoConstraints = false
         topBar.translatesAutoresizingMaskIntoConstraints = false
         topBar.delegate = self
         quickDrawer.translatesAutoresizingMaskIntoConstraints = false
@@ -152,8 +356,8 @@ final class HCCameraViewController: UIViewController {
         modeDial.translatesAutoresizingMaskIntoConstraints = false
         modeDial.delegate = self
 
-        view.addSubview(mtkView)
-        view.addSubview(horizonCrosshair)
+        view.addSubview(previewView)
+        view.addSubview(horizonGuide)
         view.addSubview(focusReticle)
         view.addSubview(topBar)
         view.addSubview(quickDrawer)
@@ -169,6 +373,7 @@ final class HCCameraViewController: UIViewController {
         bottomDeck.addSubview(shutterButton)
         bottomDeck.addSubview(thumbnailButton)
         bottomDeck.addSubview(flipOrSnapButton)
+        view.addSubview(postRenderOverlay)
 
         shutterButton.addTarget(self, action: #selector(handleShutterTap), for: .touchUpInside)
         thumbnailButton.addTarget(self, action: #selector(handleThumbnailTap), for: .touchUpInside)
@@ -176,10 +381,20 @@ final class HCCameraViewController: UIViewController {
 
         let guide = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
-            mtkView.topAnchor.constraint(equalTo: view.topAnchor),
-            mtkView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            mtkView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            mtkView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            previewView.topAnchor.constraint(equalTo: view.topAnchor),
+            previewView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            previewView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            previewView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            horizonGuide.topAnchor.constraint(equalTo: topBar.bottomAnchor),
+            horizonGuide.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            horizonGuide.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            horizonGuide.bottomAnchor.constraint(equalTo: bottomDeck.topAnchor),
+
+            postRenderOverlay.topAnchor.constraint(equalTo: view.topAnchor),
+            postRenderOverlay.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            postRenderOverlay.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            postRenderOverlay.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
             topBar.topAnchor.constraint(equalTo: guide.topAnchor),
             topBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -196,15 +411,10 @@ final class HCCameraViewController: UIViewController {
             aeAfLockBanner.widthAnchor.constraint(equalToConstant: 88),
             aeAfLockBanner.heightAnchor.constraint(equalToConstant: 20),
 
-            horizonCrosshair.centerXAnchor.constraint(equalTo: mtkView.centerXAnchor),
-            horizonCrosshair.centerYAnchor.constraint(equalTo: mtkView.centerYAnchor),
-            horizonCrosshair.widthAnchor.constraint(equalToConstant: 56),
-            horizonCrosshair.heightAnchor.constraint(equalToConstant: 1.5),
-
             telemetryPill.bottomAnchor.constraint(equalTo: zoomBar.topAnchor, constant: -6),
             telemetryPill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             telemetryPill.heightAnchor.constraint(equalToConstant: 18),
-            telemetryPill.widthAnchor.constraint(greaterThanOrEqualToConstant: 168),
+            telemetryPill.widthAnchor.constraint(greaterThanOrEqualToConstant: 182),
 
             zoomBar.bottomAnchor.constraint(equalTo: bottomDeck.topAnchor, constant: -8),
             zoomBar.centerXAnchor.constraint(equalTo: view.centerXAnchor),
@@ -271,19 +481,19 @@ final class HCCameraViewController: UIViewController {
 
     private func setupGestures() {
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleViewfinderTap(_:)))
-        mtkView.addGestureRecognizer(tap)
+        previewView.addGestureRecognizer(tap)
 
         let lp = UILongPressGestureRecognizer(target: self, action: #selector(handleViewfinderLongPress(_:)))
         lp.minimumPressDuration = 0.45
-        mtkView.addGestureRecognizer(lp)
+        previewView.addGestureRecognizer(lp)
 
         let swipeLeft = UISwipeGestureRecognizer(target: self, action: #selector(handleSwipeLeft))
         swipeLeft.direction = .left
-        mtkView.addGestureRecognizer(swipeLeft)
+        previewView.addGestureRecognizer(swipeLeft)
 
         let swipeRight = UISwipeGestureRecognizer(target: self, action: #selector(handleSwipeRight))
         swipeRight.direction = .right
-        mtkView.addGestureRecognizer(swipeRight)
+        previewView.addGestureRecognizer(swipeRight)
     }
 
     @objc private func handleShutterTap() {
@@ -292,7 +502,11 @@ final class HCCameraViewController: UIViewController {
 
     @objc private func handleThumbnailTap() {
         guard let take = latestTake else { return }
-        let pvc = HCPreviewPlayerViewController(take: take, horizonMode: camera.currentHorizonMode)
+        let pvc = HCPreviewPlayerViewController(
+            take: take,
+            horizonMode: camera.currentHorizonMode,
+            preset: camera.currentPreset
+        )
         let nav = UINavigationController(rootViewController: pvc)
         present(nav, animated: true, completion: nil)
     }
@@ -313,17 +527,17 @@ final class HCCameraViewController: UIViewController {
     }
 
     @objc private func handleViewfinderTap(_ gr: UITapGestureRecognizer) {
-        let pt = gr.location(in: mtkView)
+        let pt = gr.location(in: previewView)
         showFocusReticle(at: pt, locked: false)
-        let norm = CGPoint(x: pt.x / max(1, mtkView.bounds.width), y: pt.y / max(1, mtkView.bounds.height))
+        let norm = previewView.previewLayer.captureDevicePointConverted(fromLayerPoint: pt)
         camera.focusAndExpose(atNormalizedPoint: norm, lockAeAf: false)
     }
 
     @objc private func handleViewfinderLongPress(_ gr: UILongPressGestureRecognizer) {
         guard gr.state == .began else { return }
-        let pt = gr.location(in: mtkView)
+        let pt = gr.location(in: previewView)
         showFocusReticle(at: pt, locked: true)
-        let norm = CGPoint(x: pt.x / max(1, mtkView.bounds.width), y: pt.y / max(1, mtkView.bounds.height))
+        let norm = previewView.previewLayer.captureDevicePointConverted(fromLayerPoint: pt)
         camera.focusAndExpose(atNormalizedPoint: norm, lockAeAf: true)
     }
 
@@ -409,11 +623,11 @@ extension HCCameraViewController: HCTopControlBarDelegate, HCQuickDrawerDelegate
 
     func drawerDidToggleGrid(_ enabled: Bool) {
         isLevelVisible = enabled
-        horizonCrosshair.isHidden = !enabled
+        horizonGuide.isHidden = !enabled
     }
 
-    func drawerDidToggleUltraSidecar(_ enabled: Bool) {
-        camera.setSaveUltraSidecar(enabled)
+    func drawerDidToggleAutoRender(_ enabled: Bool) {
+        camera.setAutoRenderAfterStop(enabled)
     }
 
     func modeDialDidSelectMode(_ mode: HCCameraMode) {
@@ -458,14 +672,24 @@ extension HCCameraViewController: HCTopControlBarDelegate, HCQuickDrawerDelegate
         telemetryPill.text = String(format: "ISO %.0f · 1/%d · %@ · %.2fx · %.0fMB", iso, exposureDenom, ogTag, zoomUsed, ramMB)
 
         if isLevelVisible {
-            let levelColor = abs(horizonRollDeg) < 0.8
-                ? UIColor(red: 1.0, green: 0.84, blue: 0.04, alpha: 0.95)
-                : UIColor(white: 1.0, alpha: 0.65)
-            horizonCrosshair.backgroundColor = levelColor
+            horizonGuide.update(rollDeg: horizonRollDeg, horizonMode: camera.currentHorizonMode)
         }
     }
 
-    func cameraControllerDidFinishTake(_ take: HCRecordedTake?, savedToPhotos: Bool) {
+    func cameraControllerDidBeginPostRender(totalDurationSec: Double) {
+        shutterButton.isEnabled = false
+        modeDial.isUserInteractionEnabled = false
+        postRenderOverlay.showStart(durationSec: totalDurationSec)
+    }
+
+    func cameraControllerDidUpdatePostRender(progress: Double, doneFrames: Int, totalFrames: Int) {
+        postRenderOverlay.update(progress: progress, doneFrames: doneFrames, totalFrames: totalFrames)
+    }
+
+    func cameraControllerDidFinishTake(_ take: HCRecordedTake?, savedToPhotos: Bool, avgZoom: Double, maxHorErrDeg: Double) {
+        shutterButton.isEnabled = true
+        modeDial.isUserInteractionEnabled = true
+        postRenderOverlay.hideOverlay()
         updateShutterAppearance(isRecording: false)
         topBar.updateRecording(isRecording: false, durationSec: 0.0)
         if let t = take {
@@ -473,7 +697,11 @@ extension HCCameraViewController: HCTopControlBarDelegate, HCQuickDrawerDelegate
             if let img = t.thumbnail {
                 thumbnailButton.setImage(img, for: .normal)
             }
-            telemetryPill.text = savedToPhotos ? "Saved to Photos" : "Saved Locally"
+            if t.stabilizedMovURL != nil {
+                telemetryPill.text = String(format: "%@ · %.2fx · %.2f°", savedToPhotos ? "Stabilized & Saved" : "Stabilized", avgZoom, maxHorErrDeg)
+            } else {
+                telemetryPill.text = savedToPhotos ? "Raw Saved to Photos" : "Raw Saved Locally"
+            }
         }
     }
 

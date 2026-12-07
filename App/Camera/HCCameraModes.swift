@@ -63,12 +63,14 @@ enum HCActionPreset: Int, CaseIterable {
     case smoothDaily = 0
     case runSport = 1
     case motoPOV = 2
+    case cinemaLock = 3
 
     var label: String {
         switch self {
         case .smoothDaily: return "Daily"
         case .runSport: return "Run"
-        case .motoPOV: return "Moto POV"
+        case .motoPOV: return "Moto"
+        case .cinemaLock: return "Cinema"
         }
     }
 
@@ -89,6 +91,11 @@ enum HCActionPreset: Int, CaseIterable {
             params.velocityDamping = 0.95
             params.maxZoomCap = 1.60
             params.motoMode = true
+        case .cinemaLock:
+            params.smoothness = 0.94
+            params.velocityDamping = 0.85
+            params.maxZoomCap = 1.55
+            params.motoMode = false
         }
     }
 }

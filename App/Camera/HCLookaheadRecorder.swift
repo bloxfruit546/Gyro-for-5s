@@ -1,47 +1,48 @@
 import AVFoundation
+import CoreMedia
 import CoreVideo
 import Foundation
 import UIKit
 
 struct HCRecordedTake {
     let uuid: String
-    let movURL: URL
-    let sidecarURL: URL?
+    let rawMovURL: URL
+    var stabilizedMovURL: URL?
+    let sidecarURL: URL
     let thumbnail: UIImage?
     let durationSec: Double
+    let quadrantDeg: Int32
+    let nominalFps: Double
+    let isTimeLapse: Bool
+    let isSloMo: Bool
+
+    var movURL: URL {
+        return stabilizedMovURL ?? rawMovURL
+    }
 }
 
+/// Zero-lag direct hardware H.264 raw recorder + 200Hz IMU sidecar writer.
+/// Zero Metal/CPU warp happens during capture, keeping iPhone 5s A7 at locked 30/60/120fps.
 final class HCLookaheadRecorder {
-    private struct BufferedVideoFrame {
-        let pixelBuffer: CVPixelBuffer
-        let pts: CMTime
-        let frameMidSec: Double
-        let exposureSec: Float
-        let iso: Float
-    }
-
     private let writerQueue = DispatchQueue(label: "com.horizoncam5s.recorder.writer", qos: .userInitiated)
     private let bridge: HCLiveStabilizerSessionBridge
 
     private var assetWriter: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
     private var audioInput: AVAssetWriterInput?
-    private var pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
     private var sidecarWriter: HCSidecarWriterObjC?
 
-    private var ringBuffer: [BufferedVideoFrame] = []
-    private var windowTimestamps: [NSNumber] = []
-    private var lookaheadDepth: Int = 12
-    private var outWidth: Int = 1920
-    private var outHeight: Int = 1080
     private var activeUUID: String = ""
-    private var activeMovURL: URL?
+    private var activeRawMovURL: URL?
     private var activeSidecarURL: URL?
     private var sessionStarted = false
     private var startPts: CMTime = .invalid
     private var lastPts: CMTime = .invalid
     private var frameCounter: UInt32 = 0
+    private var activeQuadrantDeg: Int32 = 90
+    private var activeNominalFps: Double = 30.0
     private var isTimeLapse = false
+    private var isSloMo = false
     private var timeLapseSkipCounter = 0
     private var timeLapseOutFrameIdx: Int64 = 0
     private var latestThumbnail: UIImage?
@@ -61,12 +62,52 @@ final class HCLookaheadRecorder {
         self.bridge = bridge
     }
 
+    static func quickTimeTransform(quadrantDeg: Int32, width: Int, height: Int) -> CGAffineTransform {
+        let norm = ((quadrantDeg % 360) + 360) % 360
+        switch norm {
+        case 90:
+            return CGAffineTransform(rotationAngle: .pi / 2.0)
+        case 270:
+            return CGAffineTransform(rotationAngle: -.pi / 2.0)
+        case 180:
+            return CGAffineTransform(rotationAngle: .pi)
+        default:
+            return .identity
+        }
+    }
+
+    static func pruneOldTakes(keepLatest: Int = 3) {
+        let fm = FileManager.default
+        let dir = takesDirectory
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        let metas = urls.filter { $0.pathExtension == "hcmeta" }
+        guard metas.count > keepLatest else { return }
+
+        let sorted = metas.sorted { a, b in
+            let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return da > db
+        }
+
+        for oldMeta in sorted.dropFirst(keepLatest) {
+            let uuid = oldMeta.deletingPathExtension().lastPathComponent
+            try? fm.removeItem(at: oldMeta)
+            try? fm.removeItem(at: dir.appendingPathComponent("raw_\(uuid).mov"))
+            try? fm.removeItem(at: dir.appendingPathComponent("\(uuid)_stab.mov"))
+            try? fm.removeItem(at: dir.appendingPathComponent("\(uuid).mov"))
+        }
+    }
+
     func startRecording(
         sensorConfig: HCSensorConfigObjC,
         horizonMode: HCHorizonLockModeObjC,
         mode: HCCameraMode,
-        videoTransform: CGAffineTransform,
-        saveUltraSidecar: Bool,
+        quadrantDeg: Int32,
         hasAudio: Bool
     ) -> Bool {
         var startedOk = false
@@ -74,47 +115,37 @@ final class HCLookaheadRecorder {
             guard !isRecording else { return }
 
             let uuid = UUID().uuidString.prefix(8).lowercased() + "_" + String(Int(Date().timeIntervalSince1970))
-            let movURL = Self.takesDirectory.appendingPathComponent("\(uuid).mov")
-            let scURL = saveUltraSidecar ? Self.takesDirectory.appendingPathComponent("\(uuid).hcmeta") : nil
-            try? FileManager.default.removeItem(at: movURL)
-            if let s = scURL { try? FileManager.default.removeItem(at: s) }
+            let rawURL = Self.takesDirectory.appendingPathComponent("raw_\(uuid).mov")
+            let scURL = Self.takesDirectory.appendingPathComponent("\(uuid).hcmeta")
+            try? FileManager.default.removeItem(at: rawURL)
+            try? FileManager.default.removeItem(at: scURL)
 
-            let w = Int(sensorConfig.outWidth)
-            let h = Int(sensorConfig.outHeight)
+            let inW = Int(sensorConfig.inWidth)
+            let inH = Int(sensorConfig.inHeight)
             let fpsInt = max(1, Int(round(sensorConfig.nominalFps)))
-            let bitrateMbps = (h >= 1000) ? 35 : (fpsInt >= 60 ? 38 : 24)
+            let bitrateMbps = (inH >= 1000) ? 38 : (fpsInt >= 60 ? 34 : 26)
 
             do {
-                let writer = try AVAssetWriter(outputURL: movURL, fileType: .mov)
-                writer.shouldOptimizeForNetworkUse = true
+                let writer = try AVAssetWriter(outputURL: rawURL, fileType: .mov)
+                writer.shouldOptimizeForNetworkUse = false
 
                 let compProps: [String: Any] = [
                     AVVideoAverageBitRateKey: bitrateMbps * 1_000_000,
-                    AVVideoProfileLevelKey: AVVideoProfileLevelH264High41,
+                    AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
                     AVVideoH264EntropyModeKey: AVVideoH264EntropyModeCABAC,
                     AVVideoMaxKeyFrameIntervalKey: max(1, fpsInt / 2),
                     AVVideoExpectedSourceFrameRateKey: fpsInt
                 ]
                 let vSettings: [String: Any] = [
                     AVVideoCodecKey: AVVideoCodecType.h264,
-                    AVVideoWidthKey: w,
-                    AVVideoHeightKey: h,
+                    AVVideoWidthKey: inW,
+                    AVVideoHeightKey: inH,
                     AVVideoCompressionPropertiesKey: compProps
                 ]
                 let vIn = AVAssetWriterInput(mediaType: .video, outputSettings: vSettings)
                 vIn.expectsMediaDataInRealTime = true
-                vIn.transform = videoTransform
+                vIn.transform = Self.quickTimeTransform(quadrantDeg: quadrantDeg, width: inW, height: inH)
 
-                let adaptorAttrs: [String: Any] = [
-                    kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-                    kCVPixelBufferWidthKey as String: w,
-                    kCVPixelBufferHeightKey as String: h,
-                    kCVPixelBufferMetalCompatibilityKey as String: true
-                ]
-                let adaptor = AVAssetWriterInputPixelBufferAdaptor(
-                    assetWriterInput: vIn,
-                    sourcePixelBufferAttributes: adaptorAttrs
-                )
                 guard writer.canAdd(vIn) else { return }
                 writer.add(vIn)
 
@@ -136,35 +167,38 @@ final class HCLookaheadRecorder {
 
                 guard writer.startWriting() else { return }
 
-                var scWriter: HCSidecarWriterObjC?
-                if let sURL = scURL {
-                    let sw = HCSidecarWriterObjC()
-                    if sw.open(atPath: sURL.path, sensorConfig: sensorConfig, horizonMode: horizonMode) {
-                        scWriter = sw
-                    }
+                let sw = HCSidecarWriterObjC()
+                guard sw.open(
+                    atPath: scURL.path,
+                    sensorConfig: sensorConfig,
+                    horizonMode: horizonMode,
+                    quadrantDeg: Int32(quadrantDeg),
+                    biasX: self.bridge.currentBiasX,
+                    biasY: self.bridge.currentBiasY,
+                    biasZ: self.bridge.currentBiasZ
+                ) else {
+                    writer.cancelWriting()
+                    return
                 }
 
                 self.assetWriter = writer
                 self.videoInput = vIn
                 self.audioInput = aIn
-                self.pixelBufferAdaptor = adaptor
-                self.sidecarWriter = scWriter
-                self.ringBuffer.removeAll(keepingCapacity: true)
-                self.windowTimestamps.removeAll(keepingCapacity: true)
-                self.outWidth = w
-                self.outHeight = h
+                self.sidecarWriter = sw
                 self.activeUUID = uuid
-                self.activeMovURL = movURL
+                self.activeRawMovURL = rawURL
                 self.activeSidecarURL = scURL
                 self.sessionStarted = false
                 self.startPts = .invalid
                 self.lastPts = .invalid
                 self.frameCounter = 0
+                self.activeQuadrantDeg = quadrantDeg
+                self.activeNominalFps = sensorConfig.nominalFps
                 self.isTimeLapse = (mode == .timeLapse)
+                self.isSloMo = (mode == .sloMo)
                 self.timeLapseSkipCounter = 0
                 self.timeLapseOutFrameIdx = 0
                 self.latestThumbnail = nil
-                self.lookaheadDepth = (fpsInt >= 100) ? 16 : (fpsInt >= 55 ? 14 : 12)
                 self.isRecording = true
                 startedOk = true
             } catch {
@@ -186,15 +220,20 @@ final class HCLookaheadRecorder {
         }
     }
 
-    func enqueueVideoFrame(
-        pixelBuffer: CVPixelBuffer,
-        pts: CMTime,
-        frameMidSec: Double,
+    func enqueueVideoSample(
+        _ sampleBuffer: CMSampleBuffer,
+        ptsSec: Double,
         exposureSec: Float,
         iso: Float
     ) {
         writerQueue.async { [weak self] in
-            guard let self = self, self.isRecording else { return }
+            guard let self = self,
+                  self.isRecording,
+                  let writer = self.assetWriter,
+                  writer.status == .writing,
+                  let vIn = self.videoInput else {
+                return
+            }
 
             if self.isTimeLapse {
                 self.timeLapseSkipCounter += 1
@@ -203,26 +242,55 @@ final class HCLookaheadRecorder {
                 }
             }
 
-            // Dynamic 1GB RAM Jetsam Guard: trim lookahead depth if footprint > 220 MB
-            let ramMB = HCSystemProbe.currentPhysFootprintMB()
-            let safeDepth = (ramMB > 220.0) ? 4 : self.lookaheadDepth
-
-            let item = BufferedVideoFrame(
-                pixelBuffer: pixelBuffer,
-                pts: pts,
-                frameMidSec: frameMidSec,
-                exposureSec: exposureSec,
-                iso: iso
-            )
-            self.ringBuffer.append(item)
-            self.windowTimestamps.append(NSNumber(value: frameMidSec))
-
-            if self.latestThumbnail == nil {
-                self.latestThumbnail = Self.makeThumbnail(from: pixelBuffer)
+            let sampleToWrite: CMSampleBuffer
+            let writePts: CMTime
+            if self.isTimeLapse {
+                let targetPts = CMTime(value: self.timeLapseOutFrameIdx, timescale: 30)
+                let targetDur = CMTime(value: 1, timescale: 30)
+                var timing = CMSampleTimingInfo(
+                    duration: targetDur,
+                    presentationTimeStamp: targetPts,
+                    decodeTimeStamp: .invalid
+                )
+                var retimed: CMSampleBuffer?
+                let err = CMSampleBufferCreateCopyWithNewTiming(
+                    allocator: kCFAllocatorDefault,
+                    sampleBuffer: sampleBuffer,
+                    sampleTimingEntryCount: 1,
+                    sampleTimingArray: &timing,
+                    sampleBufferOut: &retimed
+                )
+                guard err == noErr, let copySB = retimed else { return }
+                sampleToWrite = copySB
+                writePts = targetPts
+            } else {
+                sampleToWrite = sampleBuffer
+                writePts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             }
 
-            if self.ringBuffer.count > safeDepth {
-                self.flushOldestFrame()
+            if !self.sessionStarted {
+                writer.startSession(atSourceTime: writePts)
+                self.sessionStarted = true
+                self.startPts = writePts
+            }
+
+            guard vIn.isReadyForMoreMediaData else { return }
+
+            if vIn.append(sampleToWrite) {
+                self.lastPts = writePts
+                if self.isTimeLapse {
+                    self.timeLapseOutFrameIdx += 1
+                }
+                if self.latestThumbnail == nil, let pb = CMSampleBufferGetImageBuffer(sampleBuffer) {
+                    self.latestThumbnail = Self.makeThumbnail(from: pb)
+                }
+                _ = self.sidecarWriter?.writeFrameIndex(
+                    self.frameCounter,
+                    ptsSec: ptsSec,
+                    exposureSec: exposureSec,
+                    iso: iso
+                )
+                self.frameCounter += 1
             }
         }
     }
@@ -250,17 +318,14 @@ final class HCLookaheadRecorder {
             }
             self.isRecording = false
 
-            // Flush remaining lookahead frames (~0.35s)
-            while !self.ringBuffer.isEmpty {
-                self.flushOldestFrame()
-            }
-
             self.videoInput?.markAsFinished()
             self.audioInput?.markAsFinished()
             self.sidecarWriter?.close()
             self.sidecarWriter = nil
 
-            guard let writer = self.assetWriter, let movURL = self.activeMovURL else {
+            guard let writer = self.assetWriter,
+                  let rawURL = self.activeRawMovURL,
+                  let scURL = self.activeSidecarURL else {
                 DispatchQueue.main.async { completion(nil) }
                 return
             }
@@ -273,27 +338,35 @@ final class HCLookaheadRecorder {
             }
 
             let uuid = self.activeUUID
-            let scURL = self.activeSidecarURL
             let thumb = self.latestThumbnail
+            let quad = self.activeQuadrantDeg
+            let fps = self.activeNominalFps
+            let tl = self.isTimeLapse
+            let sm = self.isSloMo
+            let framesWritten = self.frameCounter
 
             writer.finishWriting { [weak self] in
-                self?.bridge.flushTextureCache()
                 self?.assetWriter = nil
                 self?.videoInput = nil
                 self?.audioInput = nil
-                self?.pixelBufferAdaptor = nil
 
                 let take: HCRecordedTake?
-                if writer.status == .completed {
+                if writer.status == .completed && framesWritten > 0 {
                     take = HCRecordedTake(
                         uuid: uuid,
-                        movURL: movURL,
+                        rawMovURL: rawURL,
+                        stabilizedMovURL: nil,
                         sidecarURL: scURL,
                         thumbnail: thumb,
-                        durationSec: durSec
+                        durationSec: durSec,
+                        quadrantDeg: quad,
+                        nominalFps: fps,
+                        isTimeLapse: tl,
+                        isSloMo: sm
                     )
                 } else {
-                    try? FileManager.default.removeItem(at: movURL)
+                    try? FileManager.default.removeItem(at: rawURL)
+                    try? FileManager.default.removeItem(at: scURL)
                     take = nil
                 }
                 DispatchQueue.main.async {
@@ -303,65 +376,12 @@ final class HCLookaheadRecorder {
         }
     }
 
-    private func flushOldestFrame() {
-        guard !ringBuffer.isEmpty,
-              let writer = assetWriter,
-              writer.status == .writing,
-              let vIn = videoInput,
-              let adaptor = pixelBufferAdaptor,
-              let pool = adaptor.pixelBufferPool else {
-            if !ringBuffer.isEmpty {
-                ringBuffer.removeFirst()
-                windowTimestamps.removeFirst()
-            }
-            return
-        }
-
-        let oldest = ringBuffer.first!
-        let writePts: CMTime
-        if isTimeLapse {
-            writePts = CMTime(value: timeLapseOutFrameIdx, timescale: 30)
-            timeLapseOutFrameIdx += 1
-        } else {
-            writePts = oldest.pts
-        }
-
-        if !sessionStarted {
-            writer.startSession(atSourceTime: writePts)
-            sessionStarted = true
-            startPts = writePts
-        }
-        lastPts = writePts
-
-        var dstPBOpt: CVPixelBuffer?
-        let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &dstPBOpt)
-        if status == kCVReturnSuccess, let dstPB = dstPBOpt, vIn.isReadyForMoreMediaData {
-            let warped = bridge.renderLookaheadPixelBuffer(
-                oldest.pixelBuffer,
-                into: dstPB,
-                windowFrameMid: windowTimestamps,
-                targetIndex: 0
-            )
-            if warped {
-                _ = adaptor.append(dstPB, withPresentationTime: writePts)
-                _ = sidecarWriter?.writeFrameIndex(
-                    frameCounter,
-                    ptsSec: CMTimeGetSeconds(writePts),
-                    exposureSec: oldest.exposureSec,
-                    iso: oldest.iso
-                )
-                frameCounter += 1
-            }
-        }
-
-        ringBuffer.removeFirst()
-        windowTimestamps.removeFirst()
-    }
-
     private static func makeThumbnail(from pixelBuffer: CVPixelBuffer) -> UIImage? {
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
         let ctx = CIContext(options: nil)
-        guard let cgImg = ctx.createCGImage(ciImage, from: CGRect(x: 0, y: 0, width: 320, height: 180)) else {
+        let w = min(320, CVPixelBufferGetWidth(pixelBuffer))
+        let h = min(180, CVPixelBufferGetHeight(pixelBuffer))
+        guard let cgImg = ctx.createCGImage(ciImage, from: CGRect(x: 0, y: 0, width: w, height: h)) else {
             return nil
         }
         return UIImage(cgImage: cgImg)

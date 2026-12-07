@@ -115,6 +115,8 @@ hc::TrajectorySolveConfig toCppParams(HCStabilizeParamsObjC *cfg) {
     double _prevRecZoom;
     double _cachedHorizonRollDeg;
     double _cachedZoomUsed;
+    int _detectedQuadrantDeg;
+    hc::Vec3 _cachedBiasCam;
 }
 
 - (nullable id<MTLDevice>)metalDevice {
@@ -131,6 +133,26 @@ hc::TrajectorySolveConfig toCppParams(HCStabilizeParamsObjC *cfg) {
     return _cachedZoomUsed;
 }
 
+- (int)detectedQuadrantDeg {
+    std::lock_guard<std::mutex> lock(_imuMutex);
+    return _detectedQuadrantDeg;
+}
+
+- (double)currentBiasX {
+    std::lock_guard<std::mutex> lock(_imuMutex);
+    return _cachedBiasCam.x;
+}
+
+- (double)currentBiasY {
+    std::lock_guard<std::mutex> lock(_imuMutex);
+    return _cachedBiasCam.y;
+}
+
+- (double)currentBiasZ {
+    std::lock_guard<std::mutex> lock(_imuMutex);
+    return _cachedBiasCam.z;
+}
+
 - (instancetype)initWithSensorConfig:(HCSensorConfigObjC *)sensorConfig
                               params:(HCStabilizeParamsObjC *)params {
     self = [super init];
@@ -144,6 +166,8 @@ hc::TrajectorySolveConfig toCppParams(HCStabilizeParamsObjC *cfg) {
         _prevRecZoom = 1.0;
         _cachedHorizonRollDeg = 0.0;
         _cachedZoomUsed = 1.0;
+        _detectedQuadrantDeg = 90;
+        _cachedBiasCam = hc::Vec3(0.0, 0.0, 0.0);
 
         hc::VQFConfig vcfg;
         vcfg.isFrontCamera = _sensor.isFrontCamera;
@@ -261,6 +285,30 @@ hc::TrajectorySolveConfig toCppParams(HCStabilizeParamsObjC *cfg) {
 - (void)pushAccelTimestamp:(double)timestampSec ax:(double)ax ay:(double)ay az:(double)az {
     std::lock_guard<std::mutex> lock(_imuMutex);
     _vqf.pushAccelIOS(timestampSec, ax, ay, az);
+    const hc::Vec3 aCam = hc::mapIOSImuToCameraFrame(hc::Vec3(ax, ay, az), _sensor.isFrontCamera);
+    if (aCam.norm() > 0.5 && std::fabs(std::fabs(aCam.x) - std::fabs(aCam.y)) > 0.15) {
+        _detectedQuadrantDeg = hc::lie::detectGravityQuadrantDeg(aCam);
+    }
+    _cachedBiasCam = _vqf.latestState().gyroBiasCam;
+}
+
+- (void)refreshTelemetryForTimestamp:(double)timestampSec {
+    std::lock_guard<std::mutex> lock(_imuMutex);
+    if (_vqf.stateCount() == 0) return;
+    hc::TrajectorySolveConfig previewParams = _params;
+    previewParams.screenQuadrantDeg = _detectedQuadrantDeg;
+    const hc::Quat qRaw = _vqf.sampleOrientationAt(timestampSec);
+    _cachedHorizonRollDeg = hc::lie::computeRollErrorDeg(qRaw, hc::VQFEstimator::worldGravityDown(), _detectedQuadrantDeg);
+    const hc::Quat qPreview = hc::LookaheadTrajectorySolver::solveLivePreviewPose(
+        _vqf, timestampSec, previewParams, _prevPreviewQuat, _hasPrevPreview
+    );
+    const double zNeeded = hc::LookaheadTrajectorySolver::computeRequiredZoom(
+        (qRaw.conjugate() * qPreview).normalized(), _sensor, 4.0
+    );
+    _cachedZoomUsed = (previewParams.maxZoomCap > 1.0)
+        ? std::min(previewParams.maxZoomCap, std::max(1.06, zNeeded))
+        : std::max(1.06, zNeeded);
+    _cachedBiasCam = _vqf.latestState().gyroBiasCam;
 }
 
 - (BOOL)renderLivePreviewPixelBuffer:(CVPixelBufferRef)srcPB
@@ -454,6 +502,22 @@ hc::TrajectorySolveConfig toCppParams(HCStabilizeParamsObjC *cfg) {
 }
 
 - (BOOL)openAtPath:(NSString *)path sensorConfig:(HCSensorConfigObjC *)sensorConfig horizonMode:(HCHorizonLockModeObjC)horizonMode {
+    return [self openAtPath:path
+               sensorConfig:sensorConfig
+                horizonMode:horizonMode
+                quadrantDeg:90
+                      biasX:0.0
+                      biasY:0.0
+                      biasZ:0.0];
+}
+
+- (BOOL)openAtPath:(NSString *)path
+      sensorConfig:(HCSensorConfigObjC *)sensorConfig
+       horizonMode:(HCHorizonLockModeObjC)horizonMode
+       quadrantDeg:(int)quadrantDeg
+             biasX:(double)biasX
+             biasY:(double)biasY
+             biasZ:(double)biasZ {
     if (!path) return NO;
     hc::HCMetaHeader hdr;
     hdr.inWidth = sensorConfig.inWidth;
@@ -471,6 +535,10 @@ hc::TrajectorySolveConfig toCppParams(HCStabilizeParamsObjC *cfg) {
     hdr.isFrontCamera = sensorConfig.isFrontCamera ? 1 : 0;
     hdr.isOpenGate4x3 = sensorConfig.isOpenGate4x3 ? 1 : 0;
     hdr.horizonMode = static_cast<uint8_t>(horizonMode);
+    hdr.reserved = static_cast<uint8_t>(((quadrantDeg / 90) % 4 + 4) % 4);
+    hdr.biasX = biasX;
+    hdr.biasY = biasY;
+    hdr.biasZ = biasZ;
     return _writer.open([path UTF8String], hdr) ? YES : NO;
 }
 
@@ -513,6 +581,11 @@ hc::TrajectorySolveConfig toCppParams(HCStabilizeParamsObjC *cfg) {
 @synthesize frameCount = _frameCount;
 @synthesize avgZoom = _avgZoom;
 @synthesize maxHorizonErrorDeg = _maxHorizonErrorDeg;
+@synthesize outWidth = _outWidth;
+@synthesize outHeight = _outHeight;
+@synthesize nominalFps = _nominalFps;
+@synthesize recordedQuadrantDeg = _recordedQuadrantDeg;
+@synthesize recordedHorizonMode = _recordedHorizonMode;
 @synthesize valid = _valid;
 
 - (void)dealloc {
@@ -548,7 +621,13 @@ hc::TrajectorySolveConfig toCppParams(HCStabilizeParamsObjC *cfg) {
     _sensor.k2 = hdr.k2;
     _sensor.isFrontCamera = (hdr.isFrontCamera != 0);
     _sensor.isOpenGate4x3 = (hdr.isOpenGate4x3 != 0);
+    _outWidth = hdr.outWidth;
+    _outHeight = hdr.outHeight;
+    _nominalFps = hdr.nominalFps;
+    _recordedQuadrantDeg = static_cast<int>(hdr.reserved & 0x03) * 90;
+    _recordedHorizonMode = static_cast<HCHorizonLockModeObjC>(hdr.horizonMode);
     _params = toCppParams(params);
+    _params.screenQuadrantDeg = _recordedQuadrantDeg;
     _casStrength = params.casSharpenStrength;
     _edgeMode = params.edgeFillMode;
 
@@ -567,6 +646,7 @@ hc::TrajectorySolveConfig toCppParams(HCStabilizeParamsObjC *cfg) {
     vcfg.isFrontCamera = _sensor.isFrontCamera;
     vcfg.corneringGuardEnabled = true;
     vcfg.tauAccSec = _params.motoMode ? 8.0 : 3.0;
+    vcfg.initialBiasCam = hc::Vec3(hdr.biasX, hdr.biasY, hdr.biasZ);
     _imuStates = hc::VQFEstimator::solveOfflineBatch(gTs, gCam, aTs, aCam, vcfg);
 
     std::vector<double> frameTs(fRecs.size());
@@ -610,7 +690,7 @@ hc::TrajectorySolveConfig toCppParams(HCStabilizeParamsObjC *cfg) {
 }
 
 - (BOOL)warpPixelBuffer:(CVPixelBufferRef)srcPB into:(CVPixelBufferRef)dstPB frameIndex:(NSUInteger)frameIndex {
-    if (!_valid || !srcPB || !dstPB || frameIndex >= _traj.poses.size() || !_lumaPipeline || !_chromaPipeline) {
+    if (!_valid || !srcPB || !dstPB || _traj.poses.empty() || !_lumaPipeline || !_chromaPipeline) {
         return NO;
     }
 
@@ -629,7 +709,8 @@ hc::TrajectorySolveConfig toCppParams(HCStabilizeParamsObjC *cfg) {
     if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache, dstPB, nullptr, MTLPixelFormatR8Unorm, outW, outH, 0, &outY) != kCVReturnSuccess) { CFRelease(inY); CFRelease(inUV); return NO; }
     if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache, dstPB, nullptr, MTLPixelFormatRG8Unorm, outCW, outCH, 1, &outUV) != kCVReturnSuccess) { CFRelease(inY); CFRelease(inUV); CFRelease(outY); return NO; }
 
-    const auto &pose = _traj.poses[frameIndex];
+    const size_t safeIdx = std::min<size_t>((size_t)frameIndex, _traj.poses.size() - 1);
+    const auto &pose = _traj.poses[safeIdx];
     hc::HCVertex *vtxPtr = static_cast<hc::HCVertex *>([_vertexBuffer contents]);
     hc::WarpMeshGenerator::generateFrameMeshFromStates(
         _imuStates, pose.timestampMidSec, pose.qSmooth, pose.zoomUsed, _sensor, _params.rollingShutterCorrection, vtxPtr

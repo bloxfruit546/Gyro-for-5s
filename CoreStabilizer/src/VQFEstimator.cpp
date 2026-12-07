@@ -265,14 +265,60 @@ std::vector<VQFImuState> VQFEstimator::solveOfflineBatch(
         return out;
     }
 
+    const size_t nA = std::min(accelTs.size(), accelCam.size());
+
+    // 0. Automatic offline rest-bias refinement when no initial bias was supplied
+    Vec3 effectiveBias = config.initialBiasCam;
+    if (effectiveBias.normSquared() < 1e-12 && nG > 40 && nA > 20) {
+        Vec3 restSum(0.0, 0.0, 0.0);
+        size_t restTotal = 0;
+        size_t segStart = 0;
+        bool inSeg = false;
+        size_t aProbe = 0;
+
+        for (size_t i = 0; i < nG; ++i) {
+            while (aProbe + 1 < nA && std::fabs(accelTs[aProbe + 1] - gyroTs[i]) <= std::fabs(accelTs[aProbe] - gyroTs[i])) {
+                ++aProbe;
+            }
+            const double dt = (i > 0) ? std::max(1e-4, gyroTs[i] - gyroTs[i - 1]) : 0.01;
+            const double angAccel = (i > 0) ? ((gyroCam[i] - gyroCam[i - 1]).norm() / dt) : 0.0;
+            const double accMagDev = std::fabs(accelCam[aProbe].norm() - 1.0);
+            const bool isStill = (gyroCam[i].norm() < 0.030 && angAccel < 0.15 && accMagDev < 0.030);
+
+            if (isStill) {
+                if (!inSeg) {
+                    inSeg = true;
+                    segStart = i;
+                }
+            } else if (inSeg) {
+                if ((gyroTs[i - 1] - gyroTs[segStart]) >= 0.40) {
+                    for (size_t k = segStart; k < i; ++k) {
+                        restSum = restSum + gyroCam[k];
+                        ++restTotal;
+                    }
+                }
+                inSeg = false;
+            }
+        }
+        if (inSeg && (gyroTs[nG - 1] - gyroTs[segStart]) >= 0.40) {
+            for (size_t k = segStart; k < nG; ++k) {
+                restSum = restSum + gyroCam[k];
+                ++restTotal;
+            }
+        }
+        if (restTotal >= 20) {
+            effectiveBias = restSum * (1.0 / static_cast<double>(restTotal));
+        }
+    }
+
     // 1. Apply bias + scale calibration and integrate pure strapdown gyro with 4th-order Magnus
     std::vector<Vec3> wCorr(nG);
     std::vector<Quat> qGyro(nG, Quat::identity());
     for (size_t i = 0; i < nG; ++i) {
         wCorr[i] = Vec3(
-            (gyroCam[i].x - config.initialBiasCam.x) / config.scaleCam[0],
-            (gyroCam[i].y - config.initialBiasCam.y) / config.scaleCam[1],
-            (gyroCam[i].z - config.initialBiasCam.z) / config.scaleCam[2]
+            (gyroCam[i].x - effectiveBias.x) / config.scaleCam[0],
+            (gyroCam[i].y - effectiveBias.y) / config.scaleCam[1],
+            (gyroCam[i].z - effectiveBias.z) / config.scaleCam[2]
         );
         if (i > 0) {
             const double dt = std::min(0.15, std::max(1e-6, gyroTs[i] - gyroTs[i - 1]));
@@ -281,13 +327,12 @@ std::vector<VQFImuState> VQFEstimator::solveOfflineBatch(
         }
     }
 
-    const size_t nA = std::min(accelTs.size(), accelCam.size());
     if (nA == 0) {
         for (size_t i = 0; i < nG; ++i) {
             out[i].timestampSec = gyroTs[i];
             out[i].qWC = qGyro[i];
             out[i].omegaCam = wCorr[i];
-            out[i].gyroBiasCam = config.initialBiasCam;
+            out[i].gyroBiasCam = effectiveBias;
         }
         return out;
     }
@@ -357,7 +402,7 @@ std::vector<VQFImuState> VQFEstimator::solveOfflineBatch(
         out[i].timestampSec = tG;
         out[i].qWC = (qInc * qGyro[i]).normalized();
         out[i].omegaCam = wCorr[i];
-        out[i].gyroBiasCam = config.initialBiasCam;
+        out[i].gyroBiasCam = effectiveBias;
         out[i].isResting = (wAcc[aIdx] >= 4.0);
     }
 
