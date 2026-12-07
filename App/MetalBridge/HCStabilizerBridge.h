@@ -60,7 +60,8 @@ typedef NS_ENUM(NSInteger, HCHorizonLockModeObjC) {
 /// Render live stabilized + horizon-locked preview into MTKView drawable
 - (BOOL)renderLivePreviewPixelBuffer:(CVPixelBufferRef)srcPB
                         frameMidTime:(double)frameMidSec
-                              inView:(MTKView *)mtkView;
+                              inView:(MTKView *)mtkView
+    NS_SWIFT_NAME(renderLivePreviewPixelBuffer(_:frameMidTime:in:));
 
 /// Solve 400ms lookahead mesh and render stabilized NV12 frame into dstPB for AVAssetWriter
 - (BOOL)renderLookaheadPixelBuffer:(CVPixelBufferRef)srcPB

@@ -607,7 +607,7 @@ extension HCCameraController: AVCaptureVideoDataOutputSampleBufferDelegate, AVCa
         }
 
         if let mtkView = previewView {
-            _ = stabilizerBridge.renderLivePreviewPixelBuffer(pb, frameMidTime: frameMidSec, inView: mtkView)
+            _ = stabilizerBridge.renderLivePreviewPixelBuffer(pb, frameMidTime: frameMidSec, in: mtkView)
         }
 
         if recorder.isRecording {

@@ -106,6 +106,19 @@ def check_manifests_and_layout():
     for field in ("texSizes", "sharpAndEdge", "horizonHud"):
         assert field in metal_txt and field in mm_txt, f"Uniform field mismatch: {field}"
 
+    proj_txt = (ROOT / "project.yml").read_text(encoding="utf-8")
+    assert "TARGETED_DEVICE_FAMILY" in proj_txt, "project.yml must set TARGETED_DEVICE_FAMILY"
+
+    bridge_h_txt = (ROOT / "App" / "MetalBridge" / "HCStabilizerBridge.h").read_text(encoding="utf-8")
+    assert "NS_SWIFT_NAME(renderLivePreviewPixelBuffer(_:frameMidTime:in:))" in bridge_h_txt, (
+        "HCStabilizerBridge.h must lock NS_SWIFT_NAME(renderLivePreviewPixelBuffer(_:frameMidTime:in:))"
+    )
+    for swift_file in (ROOT / "App").rglob("*.swift"):
+        swift_txt = swift_file.read_text(encoding="utf-8")
+        assert not re.search(r"renderLivePreviewPixelBuffer\([^)]*\binView:", swift_txt), (
+            f"{swift_file.relative_to(ROOT)} must use 'in:' instead of 'inView:' for renderLivePreviewPixelBuffer"
+        )
+
     wf_dir = ROOT / ".github" / "workflows"
     if wf_dir.is_dir():
         wf_files = sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml")))
