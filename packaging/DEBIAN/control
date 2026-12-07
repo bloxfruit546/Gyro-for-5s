@@ -1,0 +1,9 @@
+Package: com.horizoncam5s.app
+Name: HorizonCam5s
+Version: 3.0.0
+Architecture: iphoneos-arm
+Description: Cinema L1 Gyro Stabilization, 360 Horizon Lock & 8MP Leveled Camera for iPhone 5s (A7 / iOS 12).
+Maintainer: HorizonCam5s
+Author: HorizonCam5s
+Section: Multimedia
+Depends: firmware (>= 12.0)

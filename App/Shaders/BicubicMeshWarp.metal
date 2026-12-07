@@ -1,0 +1,643 @@
+#include <metal_stdlib>
+using namespace metal;
+
+struct HCVertexOut {
+    float4 position [[position]];
+    float2 srcUV;
+};
+
+struct HCWarpUniforms {
+    float4 texSizes;     // (inLumaW, inLumaH, inChromaW, inChromaH)
+    float4 sharpAndEdge; // (casStrength, edgeMode [0=black,1=mirror], isFullRange601, isFrontCamera)
+    float4 horizonHud;   // (rollAngleRad, showLevelHud, isLocked360, aspectOut)
+};
+
+vertex HCVertexOut vertex_warp_mesh(
+    const device float4* vertices [[buffer(0)]],
+    uint vid [[vertex_id]]
+) {
+    const float4 v = vertices[vid];
+    HCVertexOut out;
+    out.position = float4(v.x, v.y, 0.0f, 1.0f);
+    out.srcUV = v.zw;
+    return out;
+}
+
+// Rotates native .landscapeRight NDC by 90 deg CW for Portrait-locked MTKView (+ optional selfie mirror)
+vertex HCVertexOut vertex_warp_preview(
+    const device float4* vertices [[buffer(0)]],
+    constant HCWarpUniforms& u [[buffer(1)]],
+    uint vid [[vertex_id]]
+) {
+    const float4 v = vertices[vid];
+    HCVertexOut out;
+    const float px = (u.sharpAndEdge.w > 0.5f) ? -v.y : v.y;
+    const float py = -v.x;
+    out.position = float4(px, py, 0.0f, 1.0f);
+    out.srcUV = v.zw;
+    return out;
+}
+
+inline float2 mirrorUV(float2 uv) {
+    float2 m = fmod(abs(uv), 2.0f);
+    if (m.x > 1.0f) m.x = 2.0f - m.x;
+    if (m.y > 1.0f) m.y = 2.0f - m.y;
+    return clamp(m, 0.0f, 1.0f);
+}
+
+// Evaluates 16-texel 2D Cubic B-Spline using 4 hardware bilinear samples on PowerVR TMU
+inline float sampleBSpline4TapLuma(
+    texture2d<float, access::sample> tex,
+    sampler linSamp,
+    float2 uv,
+    float2 texSize
+) {
+    const float2 invSize = 1.0f / max(texSize, float2(1.0f));
+    const float2 tc = uv * texSize - 0.5f;
+    const float2 f = fract(tc);
+    const float2 i = tc - f;
+
+    const float2 f2 = f * f;
+    const float2 f3 = f2 * f;
+
+    const float2 w0 = (1.0f / 6.0f) * (-f3 + 3.0f * f2 - 3.0f * f + 1.0f);
+    const float2 w1 = (1.0f / 6.0f) * (3.0f * f3 - 6.0f * f2 + 4.0f);
+    const float2 w2 = (1.0f / 6.0f) * (-3.0f * f3 + 3.0f * f2 + 3.0f * f + 1.0f);
+    const float2 w3 = (1.0f / 6.0f) * f3;
+
+    const float2 g0 = w0 + w1;
+    const float2 g1 = w2 + w3;
+    const float2 h0 = (w1 / max(g0, float2(1e-5f))) - 0.5f + i;
+    const float2 h1 = (w3 / max(g1, float2(1e-5f))) + 1.5f + i;
+
+    const float2 uv00 = h0 * invSize;
+    const float2 uv10 = float2(h1.x, h0.y) * invSize;
+    const float2 uv01 = float2(h0.x, h1.y) * invSize;
+    const float2 uv11 = h1 * invSize;
+
+    const float s00 = tex.sample(linSamp, uv00).r;
+    const float s10 = tex.sample(linSamp, uv10).r;
+    const float s01 = tex.sample(linSamp, uv01).r;
+    const float s11 = tex.sample(linSamp, uv11).r;
+
+    const float top = mix(s10, s00, g0.x);
+    const float bot = mix(s11, s01, g0.x);
+    return mix(bot, top, g0.y);
+}
+
+inline float2 sampleBSpline4TapChroma(
+    texture2d<float, access::sample> tex,
+    sampler linSamp,
+    float2 uv,
+    float2 texSize
+) {
+    const float2 invSize = 1.0f / max(texSize, float2(1.0f));
+    const float2 tc = uv * texSize - 0.5f;
+    const float2 f = fract(tc);
+    const float2 i = tc - f;
+
+    const float2 f2 = f * f;
+    const float2 f3 = f2 * f;
+
+    const float2 w0 = (1.0f / 6.0f) * (-f3 + 3.0f * f2 - 3.0f * f + 1.0f);
+    const float2 w1 = (1.0f / 6.0f) * (3.0f * f3 - 6.0f * f2 + 4.0f);
+    const float2 w2 = (1.0f / 6.0f) * (-3.0f * f3 + 3.0f * f2 + 3.0f * f + 1.0f);
+    const float2 w3 = (1.0f / 6.0f) * f3;
+
+    const float2 g0 = w0 + w1;
+    const float2 g1 = w2 + w3;
+    const float2 h0 = (w1 / max(g0, float2(1e-5f))) - 0.5f + i;
+    const float2 h1 = (w3 / max(g1, float2(1e-5f))) + 1.5f + i;
+
+    const float2 s00 = tex.sample(linSamp, h0 * invSize).rg;
+    const float2 s10 = tex.sample(linSamp, float2(h1.x, h0.y) * invSize).rg;
+    const float2 s01 = tex.sample(linSamp, float2(h0.x, h1.y) * invSize).rg;
+    const float2 s11 = tex.sample(linSamp, h1 * invSize).rg;
+
+    const float2 top = mix(s10, s00, g0.x);
+    const float2 bot = mix(s11, s01, g0.x);
+    return mix(bot, top, g0.y);
+}
+
+fragment float4 fragment_bicubic5tap_luma(
+    HCVertexOut in [[stage_in]],
+    texture2d<float, access::sample> lumaTex [[texture(0)]],
+    sampler linSamp [[sampler(0)]],
+    constant HCWarpUniforms& u [[buffer(0)]]
+) {
+    float2 uv = in.srcUV;
+    const bool inBounds = (uv.x >= 0.0f && uv.x <= 1.0f && uv.y >= 0.0f && uv.y <= 1.0f);
+    if (!inBounds) {
+        if (u.sharpAndEdge.y < 0.5f) {
+            return float4(0.0f, 0.0f, 0.0f, 1.0f);
+        }
+        uv = mirrorUV(uv);
+    }
+
+    const float2 texSize = u.texSizes.xy;
+    const float cBSpline = sampleBSpline4TapLuma(lumaTex, linSamp, uv, texSize);
+    const float cLin = lumaTex.sample(linSamp, uv).r;
+
+    // 5-Tap Deconvolved Contrast-Adaptive Sharpening (CAS) with anti-ringing guard
+    const float cas = clamp(u.sharpAndEdge.x, 0.0f, 1.2f);
+    const float detail = cLin - cBSpline;
+    const float haloGuard = clamp(1.0f - abs(cLin - 0.5f) * 1.4f, 0.25f, 1.0f);
+    const float outY = clamp(cBSpline + (0.65f + cas * haloGuard) * detail, 0.0f, 1.0f);
+    return float4(outY, 0.0f, 0.0f, 1.0f);
+}
+
+fragment float4 fragment_bicubic4tap_chroma(
+    HCVertexOut in [[stage_in]],
+    texture2d<float, access::sample> chromaTex [[texture(0)]],
+    sampler linSamp [[sampler(0)]],
+    constant HCWarpUniforms& u [[buffer(0)]]
+) {
+    float2 uv = in.srcUV;
+    const bool inBounds = (uv.x >= 0.0f && uv.x <= 1.0f && uv.y >= 0.0f && uv.y <= 1.0f);
+    if (!inBounds) {
+        if (u.sharpAndEdge.y < 0.5f) {
+            return float4(0.5f, 0.5f, 0.0f, 1.0f);
+        }
+        uv = mirrorUV(uv);
+    }
+
+    const float2 uvVal = sampleBSpline4TapChroma(chromaTex, linSamp, uv, u.texSizes.zw);
+    return float4(clamp(uvVal, 0.0f, 1.0f), 0.0f, 1.0f);
+}
+
+fragment float4 fragment_viewfinder_yuv_rgb(
+    HCVertexOut in [[stage_in]],
+    texture2d<float, access::sample> lumaTex [[texture(0)]],
+    texture2d<float, access::sample> chromaTex [[texture(1)]],
+    sampler linSamp [[sampler(0)]],
+    constant HCWarpUniforms& u [[buffer(0)]]
+) {
+    float2 uv = in.srcUV;
+    const bool inBounds = (uv.x >= 0.0f && uv.x <= 1.0f && uv.y >= 0.0f && uv.y <= 1.0f);
+    if (!inBounds) {
+        if (u.sharpAndEdge.y < 0.5f) {
+            return float4(0.0f, 0.0f, 0.0f, 1.0f);
+        }
+        uv = mirrorUV(uv);
+    }
+
+    const float yVal = lumaTex.sample(linSamp, uv).r;
+    const float2 cbcr = chromaTex.sample(linSamp, uv).rg - float2(0.5f, 0.5f);
+
+    // BT.709 Full-Range YCbCr -> RGB
+    const float r = yVal + 1.5748f * cbcr.y;
+    const float g = yVal - 0.1873f * cbcr.x - 0.4681f * cbcr.y;
+    const float b = yVal + 1.8556f * cbcr.x;
+    return float4(clamp(float3(r, g, b), 0.0f, 1.0f), 1.0f);
+}
+
+// ============================================================================
+// v3.0.0 Super-Edition TBDR Render-Pass Kernels (100% iOS_GPUFamily1 Safe)
+// ============================================================================
+
+struct HCRowSliceMetal {
+    float4 hRow0;
+    float4 hRow1;
+    float4 hRow2;
+};
+
+struct HCFrameSliceUniforms {
+    HCRowSliceMetal slices[64];
+    HCRowSliceMetal histH[3];
+    float4 histGains;      // (gain0, gain1, gain2, scanAlongX)
+    float4 polishParams;   // (edgeFillMode [0=black,1=temporal,2=mirror], casStrength, sub1HzZoom, histCount)
+    float4 sizeParams;     // (outW, outH, inW, inH)
+    float4 lumaAndChroma;  // (lumaInW, lumaInH, chromaOffX / quadDeg, chromaOffY / mirrorHoriz)
+    float4 intrinsics;     // (fx, fy, cx, cy)
+    float4 distortion;     // (k1, k2, p1, p2)
+};
+
+struct HCFullscreenOut {
+    float4 position [[position]];
+};
+
+vertex HCFullscreenOut vertex_fullscreen_triangle(uint vid [[vertex_id]]) {
+    HCFullscreenOut out;
+    const float2 pos[3] = {
+        float2(-1.0f, -1.0f),
+        float2( 3.0f, -1.0f),
+        float2(-1.0f,  3.0f)
+    };
+    out.position = float4(pos[vid], 0.0f, 1.0f);
+    return out;
+}
+
+inline float hc_sinc(float x) {
+    if (fabs(x) < 1e-5f) return 1.0f;
+    const float pix = 3.14159265358979323846f * x;
+    return sin(pix) / pix;
+}
+
+inline float hc_lanczos4(float x) {
+    const float ax = fabs(x);
+    if (ax >= 4.0f) return 0.0f;
+    return hc_sinc(x) * hc_sinc(x * 0.25f);
+}
+
+inline float hc_lanczos2(float x) {
+    const float ax = fabs(x);
+    if (ax >= 2.0f) return 0.0f;
+    return hc_sinc(x) * hc_sinc(x * 0.5f);
+}
+
+inline float3 hc_applyBrownConrady(float sx, float sy, constant HCFrameSliceUniforms& u) {
+    const float k1 = u.distortion.x;
+    const float k2 = u.distortion.y;
+    const float p1 = u.distortion.z;
+    const float p2 = u.distortion.w;
+    if (fabs(k1) > 1e-6f || fabs(k2) > 1e-6f || fabs(p1) > 1e-6f || fabs(p2) > 1e-6f) {
+        const float xn = (sx - u.intrinsics.z) / u.intrinsics.x;
+        const float yn = (sy - u.intrinsics.w) / u.intrinsics.y;
+        const float r2 = xn * xn + yn * yn;
+        if (r2 > 2.5f) {
+            return float3(0.0f, 0.0f, 0.0f);
+        }
+        const float radial = 1.0f + k1 * r2 + k2 * r2 * r2;
+        const float xy2 = 2.0f * xn * yn;
+        const float xd = xn * radial + p1 * xy2 + p2 * (r2 + 2.0f * xn * xn);
+        const float yd = yn * radial + p1 * (r2 + 2.0f * yn * yn) + p2 * xy2;
+        sx = xd * u.intrinsics.x + u.intrinsics.z;
+        sy = yd * u.intrinsics.y + u.intrinsics.w;
+    }
+    return float3(sx, sy, 1.0f);
+}
+
+inline float3 hc_solveRSAndDistort(float dstX, float dstY, constant HCFrameSliceUniforms& u) {
+    const float inWMinus1 = max(u.lumaAndChroma.x - 1.0f, 1.0f);
+    const float inHMinus1 = max(u.lumaAndChroma.y - 1.0f, 1.0f);
+    const bool scanAlongX = (u.histGains.w > 0.5f);
+    float rowNorm = 0.5f;
+
+    const float3 dstP = float3(dstX, dstY, 1.0f);
+    float sx = dstX;
+    float sy = dstY;
+
+    for (int iter = 0; iter < 4; ++iter) {
+        const float fIdx = clamp(rowNorm * 63.0f, 0.0f, 63.0f);
+        const int i0 = min(int(floor(fIdx)), 62);
+        const float t = fIdx - float(i0);
+
+        const float3 r0 = mix(u.slices[i0].hRow0.xyz, u.slices[i0 + 1].hRow0.xyz, t);
+        const float3 r1 = mix(u.slices[i0].hRow1.xyz, u.slices[i0 + 1].hRow1.xyz, t);
+        const float3 r2 = mix(u.slices[i0].hRow2.xyz, u.slices[i0 + 1].hRow2.xyz, t);
+
+        const float w = dot(r2, dstP);
+        if (w <= 0.10f) {
+            return float3(0.0f, 0.0f, 0.0f);
+        }
+        const float invW = 1.0f / w;
+        sx = dot(r0, dstP) * invW;
+        sy = dot(r1, dstP) * invW;
+        rowNorm = scanAlongX
+            ? clamp((sx - 0.5f) / inWMinus1, 0.0f, 1.0f)
+            : clamp((sy - 0.5f) / inHMinus1, 0.0f, 1.0f);
+    }
+
+    return hc_applyBrownConrady(sx, sy, u);
+}
+
+inline float3 hc_projectHistory(float dstX, float dstY, int histIdx, constant HCFrameSliceUniforms& u) {
+    const float3 dstP = float3(dstX, dstY, 1.0f);
+    const float w = dot(u.histH[histIdx].hRow2.xyz, dstP);
+    if (w <= 0.15f) {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+    const float invW = 1.0f / w;
+    const float sx = dot(u.histH[histIdx].hRow0.xyz, dstP) * invW;
+    const float sy = dot(u.histH[histIdx].hRow1.xyz, dstP) * invW;
+    return hc_applyBrownConrady(sx, sy, u);
+}
+
+inline float hc_mirrorCoord(float v, float maxV) {
+    if (maxV <= 1.0f) return 0.0f;
+    float m = fmod(fabs(v), 2.0f * maxV);
+    if (m > maxV) m = 2.0f * maxV - m;
+    return clamp(m, 0.0f, maxV);
+}
+
+inline float hc_bilerpLuma(texture2d<float, access::read> tex, float sx, float sy, int maxX, int maxY) {
+    const int x0 = clamp(int(floor(sx)), 0, maxX);
+    const int y0 = clamp(int(floor(sy)), 0, maxY);
+    const int x1 = min(x0 + 1, maxX);
+    const int y1 = min(y0 + 1, maxY);
+    const float fx = clamp(sx - float(x0), 0.0f, 1.0f);
+    const float fy = clamp(sy - float(y0), 0.0f, 1.0f);
+    const float v00 = tex.read(uint2(x0, y0)).r;
+    const float v10 = tex.read(uint2(x1, y0)).r;
+    const float v01 = tex.read(uint2(x0, y1)).r;
+    const float v11 = tex.read(uint2(x1, y1)).r;
+    return mix(mix(v00, v10, fx), mix(v01, v11, fx), fy);
+}
+
+inline float2 hc_bilerpChroma(texture2d<float, access::read> tex, float sx, float sy, int maxX, int maxY) {
+    const int x0 = clamp(int(floor(sx)), 0, maxX);
+    const int y0 = clamp(int(floor(sy)), 0, maxY);
+    const int x1 = min(x0 + 1, maxX);
+    const int y1 = min(y0 + 1, maxY);
+    const float fx = clamp(sx - float(x0), 0.0f, 1.0f);
+    const float fy = clamp(sy - float(y0), 0.0f, 1.0f);
+    const float2 v00 = tex.read(uint2(x0, y0)).rg;
+    const float2 v10 = tex.read(uint2(x1, y0)).rg;
+    const float2 v01 = tex.read(uint2(x0, y1)).rg;
+    const float2 v11 = tex.read(uint2(x1, y1)).rg;
+    return mix(mix(v00, v10, fx), mix(v01, v11, fx), fy);
+}
+
+fragment float4 fragment_lanczos4_warp_luma(
+    HCFullscreenOut in [[stage_in]],
+    texture2d<float, access::read> inTex [[texture(0)]],
+    texture2d<float, access::read> histTex0 [[texture(1)]],
+    texture2d<float, access::read> histTex1 [[texture(2)]],
+    texture2d<float, access::read> histTex2 [[texture(3)]],
+    constant HCFrameSliceUniforms& u [[buffer(0)]]
+) {
+    const int edgeFillMode = int(u.polishParams.x + 0.5f);
+    const float sharpenStrength = u.polishParams.y;
+    const float currentZoom = u.polishParams.z;
+    const int histCount = int(u.polishParams.w + 0.5f);
+
+    const float dstX = in.position.x;
+    const float dstY = in.position.y;
+    const float3 solved = hc_solveRSAndDistort(dstX, dstY, u);
+
+    const int maxX = int(u.lumaAndChroma.x) - 1;
+    const int maxY = int(u.lumaAndChroma.y) - 1;
+    const float2 src = solved.xy - 0.5f;
+
+    float edgeDist = -100.0f;
+    if (solved.z > 0.5f) {
+        edgeDist = min(min(src.x, float(maxX) - src.x), min(src.y, float(maxY) - src.y));
+    }
+
+    float curVal = 0.0f;
+    const bool inValid = (edgeDist >= 0.0f);
+    if (inValid) {
+        const int ix = int(floor(src.x));
+        const int iy = int(floor(src.y));
+        const float fx = src.x - float(ix);
+        const float fy = src.y - float(iy);
+
+        float wx[8];
+        float wy[8];
+        for (int k = 0; k < 8; ++k) {
+            const float offset = float(k - 3);
+            wx[k] = hc_lanczos4(fx - offset);
+            wy[k] = hc_lanczos4(fy - offset);
+        }
+
+        const float c00 = inTex.read(uint2(clamp(ix, 0, maxX), clamp(iy, 0, maxY))).r;
+        const float c10 = inTex.read(uint2(clamp(ix + 1, 0, maxX), clamp(iy, 0, maxY))).r;
+        const float c01 = inTex.read(uint2(clamp(ix, 0, maxX), clamp(iy + 1, 0, maxY))).r;
+        const float c11 = inTex.read(uint2(clamp(ix + 1, 0, maxX), clamp(iy + 1, 0, maxY))).r;
+        const float min2x2 = min(min(c00, c10), min(c01, c11));
+        const float max2x2 = max(max(c00, c10), max(c01, c11));
+
+        float sum = 0.0f;
+        float wSum = 0.0f;
+        for (int dy = -3; dy <= 4; ++dy) {
+            const float wRow = wy[dy + 3];
+            const int py = clamp(iy + dy, 0, maxY);
+            for (int dx = -3; dx <= 4; ++dx) {
+                const float weight = wx[dx + 3] * wRow;
+                const int px = clamp(ix + dx, 0, maxX);
+                sum += inTex.read(uint2(px, py)).r * weight;
+                wSum += weight;
+            }
+        }
+
+        const float rawY = sum / max(wSum, 1e-5f);
+        const float clampedY = clamp(rawY, min2x2 - 0.025f, max2x2 + 0.025f);
+        const float relaxedY = mix(rawY, clampedY, 0.75f);
+
+        float sharpenedY = relaxedY;
+        if (sharpenStrength > 1e-4f) {
+            const float gradX = 0.5f * abs((c10 + c11) - (c00 + c01));
+            const float gradY = 0.5f * abs((c01 + c11) - (c00 + c10));
+            const float coherentGrad = max(gradX, gradY);
+            const float flatNoiseGate = smoothstep(0.025f, 0.085f, coherentGrad);
+            const float haloGuard = clamp(1.0f - max2x2, 0.0f, 1.0f);
+            const float zoomBoost = clamp(1.0f + 0.70f * (currentZoom - 1.0f), 1.0f, 1.60f);
+            const float avg2x2 = 0.25f * (c00 + c10 + c01 + c11);
+            const float detail = relaxedY - avg2x2;
+            const float casWeight = sharpenStrength * zoomBoost * flatNoiseGate * (0.35f + 0.65f * haloGuard);
+            sharpenedY = clamp(relaxedY + casWeight * detail, 0.0f, 1.0f);
+        }
+        curVal = sharpenedY;
+        if (edgeFillMode != 1 || edgeDist >= 16.0f || histCount <= 0) {
+            return float4(curVal, 0.0f, 0.0f, 1.0f);
+        }
+    }
+
+    if (edgeFillMode == 1 && histCount > 0) {
+        for (int h = 0; h < min(histCount, 3); ++h) {
+            const float3 hSolved = hc_projectHistory(dstX, dstY, h, u);
+            if (hSolved.z > 0.5f &&
+                hSolved.x >= 4.0f && hSolved.x <= u.lumaAndChroma.x - 5.0f &&
+                hSolved.y >= 4.0f && hSolved.y <= u.lumaAndChroma.y - 5.0f) {
+                const float hx = hSolved.x - 0.5f;
+                const float hy = hSolved.y - 0.5f;
+                float hVal = 0.0f;
+                if (h == 0) hVal = hc_bilerpLuma(histTex0, hx, hy, maxX, maxY) * u.histGains.x;
+                else if (h == 1) hVal = hc_bilerpLuma(histTex1, hx, hy, maxX, maxY) * u.histGains.y;
+                else hVal = hc_bilerpLuma(histTex2, hx, hy, maxX, maxY) * u.histGains.z;
+                hVal = clamp(hVal, 0.0f, 1.0f);
+                if (inValid) {
+                    const float feather = smoothstep(0.0f, 16.0f, edgeDist);
+                    return float4(mix(hVal, curVal, feather), 0.0f, 0.0f, 1.0f);
+                }
+                return float4(hVal, 0.0f, 0.0f, 1.0f);
+            }
+        }
+    }
+
+    if (inValid) return float4(curVal, 0.0f, 0.0f, 1.0f);
+    if (edgeFillMode != 0 && solved.z > 0.5f) {
+        const float mx = hc_mirrorCoord(src.x, float(maxX));
+        const float my = hc_mirrorCoord(src.y, float(maxY));
+        const float c = hc_bilerpLuma(inTex, mx, my, maxX, maxY) * 0.4f;
+        const float l = hc_bilerpLuma(inTex, hc_mirrorCoord(mx - 2.0f, float(maxX)), my, maxX, maxY) * 0.15f;
+        const float r = hc_bilerpLuma(inTex, hc_mirrorCoord(mx + 2.0f, float(maxX)), my, maxX, maxY) * 0.15f;
+        const float up = hc_bilerpLuma(inTex, mx, hc_mirrorCoord(my - 2.0f, float(maxY)), maxX, maxY) * 0.15f;
+        const float dn = hc_bilerpLuma(inTex, mx, hc_mirrorCoord(my + 2.0f, float(maxY)), maxX, maxY) * 0.15f;
+        return float4(clamp(c + l + r + up + dn, 0.0f, 1.0f), 0.0f, 0.0f, 1.0f);
+    }
+    return float4(0.0f, 0.0f, 0.0f, 1.0f);
+}
+
+fragment float4 fragment_lanczos4_warp_chroma(
+    HCFullscreenOut in [[stage_in]],
+    texture2d<float, access::read> inTex [[texture(0)]],
+    texture2d<float, access::read> histTex0 [[texture(1)]],
+    texture2d<float, access::read> histTex1 [[texture(2)]],
+    texture2d<float, access::read> histTex2 [[texture(3)]],
+    constant HCFrameSliceUniforms& u [[buffer(0)]]
+) {
+    const int edgeFillMode = int(u.polishParams.x + 0.5f);
+    const float chromaOffX = (u.lumaAndChroma.z > 0.1f) ? u.lumaAndChroma.z : 1.0f;
+    const float chromaOffY = (u.lumaAndChroma.w > 0.1f) ? u.lumaAndChroma.w : 1.0f;
+    const int histCount = int(u.polishParams.w + 0.5f);
+
+    const float2 lumaDst = (in.position.xy - 0.5f) * 2.0f + float2(chromaOffX, chromaOffY);
+    const float3 solved = hc_solveRSAndDistort(lumaDst.x, lumaDst.y, u);
+
+    const int maxX = int(u.sizeParams.z) - 1;
+    const int maxY = int(u.sizeParams.w) - 1;
+    const float sx = (solved.x - chromaOffX) * 0.5f;
+    const float sy = (solved.y - chromaOffY) * 0.5f;
+
+    float edgeDist = -100.0f;
+    if (solved.z > 0.5f) {
+        edgeDist = min(min(sx, float(maxX) - sx), min(sy, float(maxY) - sy));
+    }
+
+    float2 curUV = float2(0.5f, 0.5f);
+    const bool inValid = (edgeDist >= 0.0f);
+    if (inValid) {
+        const int ix = int(floor(sx));
+        const int iy = int(floor(sy));
+        const float fx = sx - float(ix);
+        const float fy = sy - float(iy);
+
+        float wx[4];
+        float wy[4];
+        for (int k = 0; k < 4; ++k) {
+            const float offset = float(k - 1);
+            wx[k] = hc_lanczos2(fx - offset);
+            wy[k] = hc_lanczos2(fy - offset);
+        }
+
+        float2 sum = float2(0.0f, 0.0f);
+        float wSum = 0.0f;
+        for (int dy = -1; dy <= 2; ++dy) {
+            const float wRow = wy[dy + 1];
+            const int py = clamp(iy + dy, 0, maxY);
+            for (int dx = -1; dx <= 2; ++dx) {
+                const float weight = wx[dx + 1] * wRow;
+                const int px = clamp(ix + dx, 0, maxX);
+                sum += inTex.read(uint2(px, py)).rg * weight;
+                wSum += weight;
+            }
+        }
+        curUV = clamp(sum / max(wSum, 1e-5f), 0.0f, 1.0f);
+        if (edgeFillMode != 1 || edgeDist >= 8.0f || histCount <= 0) {
+            return float4(curUV.x, curUV.y, 0.0f, 1.0f);
+        }
+    }
+
+    if (edgeFillMode == 1 && histCount > 0) {
+        for (int h = 0; h < min(histCount, 3); ++h) {
+            const float3 hSolved = hc_projectHistory(lumaDst.x, lumaDst.y, h, u);
+            if (hSolved.z > 0.5f &&
+                hSolved.x >= 4.0f && hSolved.x <= u.lumaAndChroma.x - 5.0f &&
+                hSolved.y >= 4.0f && hSolved.y <= u.lumaAndChroma.y - 5.0f) {
+                const float hsx = (hSolved.x - chromaOffX) * 0.5f;
+                const float hsy = (hSolved.y - chromaOffY) * 0.5f;
+                float2 hUV = float2(0.5f, 0.5f);
+                if (h == 0) hUV = hc_bilerpChroma(histTex0, hsx, hsy, maxX, maxY);
+                else if (h == 1) hUV = hc_bilerpChroma(histTex1, hsx, hsy, maxX, maxY);
+                else hUV = hc_bilerpChroma(histTex2, hsx, hsy, maxX, maxY);
+                if (inValid) {
+                    const float feather = smoothstep(0.0f, 8.0f, edgeDist);
+                    const float2 blended = mix(hUV, curUV, feather);
+                    return float4(blended.x, blended.y, 0.0f, 1.0f);
+                }
+                return float4(hUV.x, hUV.y, 0.0f, 1.0f);
+            }
+        }
+    }
+
+    if (inValid) return float4(curUV.x, curUV.y, 0.0f, 1.0f);
+    if (edgeFillMode != 0 && solved.z > 0.5f) {
+        const float2 mUV = hc_bilerpChroma(
+            inTex, hc_mirrorCoord(sx, float(maxX)), hc_mirrorCoord(sy, float(maxY)), maxX, maxY
+        );
+        return float4(mUV.x, mUV.y, 0.0f, 1.0f);
+    }
+    return float4(0.5f, 0.5f, 0.0f, 1.0f);
+}
+
+fragment float4 fragment_lanczos4_warp_rgba(
+    HCFullscreenOut in [[stage_in]],
+    texture2d<float, access::read> inTex [[texture(0)]],
+    constant HCFrameSliceUniforms& u [[buffer(0)]]
+) {
+    const int quadDeg = int(u.lumaAndChroma.z + 0.5f);
+    const bool mirrorHoriz = (u.lumaAndChroma.w > 0.5f);
+    const float outW = u.sizeParams.x;
+    const float outH = u.sizeParams.y;
+    const bool isPortrait = (quadDeg == 90 || quadDeg == 270);
+    const float dispW = isPortrait ? outH : outW;
+
+    float uDisp = in.position.x;
+    float vDisp = in.position.y;
+    if (mirrorHoriz) {
+        uDisp = dispW - uDisp;
+    }
+
+    float dstLX = uDisp;
+    float dstLY = vDisp;
+    if (quadDeg == 90) {
+        dstLX = vDisp;
+        dstLY = outH - uDisp;
+    } else if (quadDeg == 180) {
+        dstLX = outW - uDisp;
+        dstLY = outH - vDisp;
+    } else if (quadDeg == 270) {
+        dstLX = outW - vDisp;
+        dstLY = uDisp;
+    }
+
+    const float3 solved = hc_solveRSAndDistort(dstLX, dstLY, u);
+    if (solved.z <= 0.5f) {
+        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+
+    const int maxX = int(u.lumaAndChroma.x) - 1;
+    const int maxY = int(u.lumaAndChroma.y) - 1;
+    const float2 src = clamp(solved.xy - 0.5f, float2(0.0f), float2(float(maxX), float(maxY)));
+    const int ix = int(floor(src.x));
+    const int iy = int(floor(src.y));
+    const float fx = src.x - float(ix);
+    const float fy = src.y - float(iy);
+
+    float wx[8];
+    float wy[8];
+    for (int k = 0; k < 8; ++k) {
+        const float offset = float(k - 3);
+        wx[k] = hc_lanczos4(fx - offset);
+        wy[k] = hc_lanczos4(fy - offset);
+    }
+
+    const float3 c00 = inTex.read(uint2(clamp(ix, 0, maxX), clamp(iy, 0, maxY))).rgb;
+    const float3 c10 = inTex.read(uint2(clamp(ix + 1, 0, maxX), clamp(iy, 0, maxY))).rgb;
+    const float3 c01 = inTex.read(uint2(clamp(ix, 0, maxX), clamp(iy + 1, 0, maxY))).rgb;
+    const float3 c11 = inTex.read(uint2(clamp(ix + 1, 0, maxX), clamp(iy + 1, 0, maxY))).rgb;
+    const float3 min2 = min(min(c00, c10), min(c01, c11));
+    const float3 max2 = max(max(c00, c10), max(c01, c11));
+
+    float3 sum = float3(0.0f);
+    float wSum = 0.0f;
+    for (int dy = -3; dy <= 4; ++dy) {
+        const float wRow = wy[dy + 3];
+        const int py = clamp(iy + dy, 0, maxY);
+        for (int dx = -3; dx <= 4; ++dx) {
+            const float weight = wx[dx + 3] * wRow;
+            const int px = clamp(ix + dx, 0, maxX);
+            sum += inTex.read(uint2(px, py)).rgb * weight;
+            wSum += weight;
+        }
+    }
+
+    const float3 rawRGB = sum / max(wSum, 1e-5f);
+    const float3 clampedRGB = clamp(rawRGB, min2 - 0.025f, max2 + 0.025f);
+    const float3 relaxedRGB = mix(rawRGB, clampedRGB, 0.75f);
+    const float3 avg2 = 0.25f * (c00 + c10 + c01 + c11);
+    const float sharpenStrength = u.polishParams.y;
+    const float3 finalRGB = clamp(relaxedRGB + sharpenStrength * (relaxedRGB - avg2), 0.0f, 1.0f);
+    return float4(finalRGB, 1.0f);
+}
