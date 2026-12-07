@@ -98,7 +98,8 @@ public:
         const std::vector<double>* residualShiftX = nullptr,
         const std::vector<double>* residualShiftY = nullptr,
         EdgeFillMode edgeFillMode = EdgeFillMode::TemporalFullFrame,
-        double userBaseZoom = 1.0
+        double userBaseZoom = 1.0,
+        HorizonMode horizonMode = HorizonMode::Lock360
     );
 
     /// Computes exact 360-deg horizon-locked inverse homography for an 8MP / Square still photo

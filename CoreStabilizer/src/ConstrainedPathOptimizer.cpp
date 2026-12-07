@@ -512,19 +512,7 @@ ConstrainedPathResult ConstrainedPathOptimizer::solve(
     std::vector<double> panX, panY, panZ;
     computePerAxisPanWeights(omegaBase, fps, panX, panY, panZ, res.avgPanRatio);
 
-    double smoothInputScale = 1.0;
-    if (omegaBase.size() >= 4) {
-        std::vector<double> d2Omega;
-        d2Omega.reserve(omegaBase.size() - 2);
-        for (size_t i = 1; i + 1 < omegaBase.size(); ++i) {
-            const Vec3 d2 = omegaBase[i + 1] - omegaBase[i] * 2.0 + omegaBase[i - 1];
-            d2Omega.push_back(d2.norm());
-        }
-        std::sort(d2Omega.begin(), d2Omega.end());
-        const double q75D2 = d2Omega[(3 * d2Omega.size()) / 4];
-        const double hfRamp = std::min(1.0, std::max(0.0, (q75D2 - 0.008) / (0.045 - 0.008)));
-        smoothInputScale = hfRamp * hfRamp;
-    }
+    const double smoothInputScale = 1.0;
 
     const double pSmooth = (config.pitchSmoothness >= 0.0) ? config.pitchSmoothness : config.smoothness;
     const double ySmooth = (config.yawSmoothness >= 0.0)   ? config.yawSmoothness   : config.smoothness;

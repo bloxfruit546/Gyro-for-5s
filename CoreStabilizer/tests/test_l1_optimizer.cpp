@@ -145,6 +145,99 @@ int main() {
         assert(wrapStepDeg < 0.6);
     }
 
-    std::printf("[PASS] test_l1_optimizer (Banded LDLT, L1 ADMM, Level45 +-180 continuity)\n");
+    // 4. Real-Device Tilted (28 deg) + Shaky 60fps Regression at maxZoomCap = 1.36
+    {
+        const double fps = 60.0;
+        const double imuHz = 200.0;
+        const int nImu = 700;
+        const double dtImu = 1.0 / imuHz;
+        const double t0 = 14523.45; // Non-zero mach_absolute_time domain
+
+        std::vector<double> imuTs(nImu);
+        std::vector<hc::Vec3> gyroCam(nImu), accelCam(nImu);
+        // Phone held at 28 deg roll tilt relative to World
+        hc::Quat qTrue = hc::lie::expSO3(hc::Vec3(0.0, 0.0, 28.0 * kPi / 180.0));
+
+        for (int i = 0; i < nImu; ++i) {
+            const double t = t0 - 0.20 + i * dtImu;
+            imuTs[i] = t;
+            const double dtRel = t - t0;
+            const hc::Vec3 w(
+                0.28 * std::cos(2.0 * kPi * 2.2 * dtRel) + 0.14 * std::sin(2.0 * kPi * 5.1 * dtRel),
+                0.24 * std::sin(2.0 * kPi * 2.4 * dtRel) + 0.12 * std::cos(2.0 * kPi * 4.8 * dtRel),
+                0.15 * std::sin(2.0 * kPi * 1.9 * dtRel)
+            );
+            gyroCam[i] = w;
+            if (i > 0) qTrue = hc::lie::integrateStep(qTrue, w, dtImu);
+            accelCam[i] = qTrue.conjugate().rotateVector(hc::Vec3(0.0, 1.0, 0.0));
+        }
+
+        hc::VQFConfig vcfg;
+        vcfg.corneringGuardEnabled = true;
+        vcfg.tauAccSec = 3.0;
+        const auto imuStates = hc::VQFEstimator::solveOfflineBatch(imuTs, gyroCam, imuTs, accelCam, vcfg);
+        assert(!imuStates.empty());
+
+        const int nFrames = 180;
+        std::vector<double> frameTs(nFrames);
+        for (int f = 0; f < nFrames; ++f) {
+            frameTs[f] = t0 + f / fps;
+        }
+
+        const auto prof = hc::SensorFormatProfile::iPhone5s720p60();
+        hc::TrajectorySolveConfig tcfg;
+        tcfg.smoothness = 0.78;
+        tcfg.maxZoomCap = 1.36;
+        tcfg.autoBoostZoom = true;
+        tcfg.horizonMode = hc::HorizonMode::Lock360;
+        tcfg.useL1OptimalPath = true;
+        tcfg.screenQuadrantDeg = 0;
+
+        const auto traj = hc::LookaheadTrajectorySolver::solveFullClip(imuStates, frameTs, prof, tcfg);
+        assert(traj.valid);
+
+        const auto warps = hc::FrameWarpCalculator::computeAllFramesWithRollingShutter(
+            imuStates, traj, prof, fps, tcfg.maxZoomCap, true, true, nullptr, nullptr,
+            hc::EdgeFillMode::TemporalFullFrame, 1.0, hc::HorizonMode::Lock360
+        );
+        assert(warps.frameLUTs.size() == static_cast<size_t>(nFrames));
+        assert(warps.adjustedSmoothQuats.size() == static_cast<size_t>(nFrames));
+
+        // 1. Horizon roll error MUST remain < 0.05 deg (28 deg tilt NOT sacrificed to 1.36x zoom cap)
+        double maxAdjHorErrDeg = 0.0;
+        std::vector<hc::SolvedFramePose> adjPoses = traj.poses;
+        for (int f = 0; f < nFrames; ++f) {
+            adjPoses[f].qSmooth = warps.adjustedSmoothQuats[f];
+            const double herr = std::fabs(hc::lie::computeRollErrorDeg(
+                warps.adjustedSmoothQuats[f], hc::VQFEstimator::worldGravityDown(), 0
+            ));
+            if (herr > maxAdjHorErrDeg) maxAdjHorErrDeg = herr;
+        }
+        assert(maxAdjHorErrDeg < 0.05);
+
+        // 2. Smoothness MUST NOT collapse at 60fps (> 85% jerk reduction)
+        double rawJerkSq = 0.0;
+        for (int f = 3; f < nFrames; ++f) {
+            const hc::Vec3 w0 = hc::lie::logSO3(traj.poses[f - 3].qRawMid.conjugate() * traj.poses[f - 2].qRawMid) * fps;
+            const hc::Vec3 w1 = hc::lie::logSO3(traj.poses[f - 2].qRawMid.conjugate() * traj.poses[f - 1].qRawMid) * fps;
+            const hc::Vec3 w2 = hc::lie::logSO3(traj.poses[f - 1].qRawMid.conjugate() * traj.poses[f].qRawMid) * fps;
+            const hc::Vec3 j = (w2 - w1 * 2.0 + w0) * (fps * fps);
+            rawJerkSq += j.normSquared();
+        }
+        const double rawJerkRms = std::sqrt(rawJerkSq / std::max(1, nFrames - 3));
+        const auto repAdj = hc::BenchmarkMetrics::evaluateTrajectory(adjPoses, fps, 3.0);
+        assert(repAdj.jerkRms < rawJerkRms * 0.15);
+
+        // 3. Per-frame homographies must evolve dynamically (not frozen at frame 0)
+        double diffNorm = 0.0;
+        for (int k = 0; k < 9; ++k) {
+            const double d = static_cast<double>(warps.frameLUTs[0].sliceH[32][k]) -
+                             static_cast<double>(warps.frameLUTs[25].sliceH[32][k]);
+            diffNorm += d * d;
+        }
+        assert(std::sqrt(diffNorm) > 0.02);
+    }
+
+    std::printf("[PASS] test_l1_optimizer (Banded LDLT, L1 ADMM, Level45 +-180, 28deg-60fps Horizon Regression)\n");
     return 0;
 }

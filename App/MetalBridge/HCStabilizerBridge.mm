@@ -739,6 +739,8 @@ void downsampleLumaBox(
 
     float _casStrength;
     int _edgeMode;
+    bool _hasRenderPtsAnchor;
+    double _renderPtsOffsetSec;
 }
 
 @synthesize frameCount = _frameCount;
@@ -779,6 +781,8 @@ void downsampleLumaBox(
     _syncFrames.clear();
     _hasLoadedSidecar = false;
     _hasRefinerActive = false;
+    _hasRenderPtsAnchor = false;
+    _renderPtsOffsetSec = 0.0;
     _pending2DFrames.clear();
     [self clearHistoryRing];
 }
@@ -876,6 +880,8 @@ void downsampleLumaBox(
 
 - (BOOL)prepareWithSidecarPath:(NSString *)sidecarPath params:(HCStabilizeParamsObjC *)params {
     _valid = NO;
+    _hasRenderPtsAnchor = false;
+    _renderPtsOffsetSec = 0.0;
     [self clearHistoryRing];
     if (!sidecarPath) return NO;
 
@@ -1005,8 +1011,15 @@ void downsampleLumaBox(
     vcfg.tauAccSec = _params.motoMode ? 8.0 : 3.0;
     vcfg.mahonyKp = _params.motoMode ? 0.25 : 0.35;
     vcfg.enableGatedMahony = true;
-    // Transform header bias into current synced axis frame
-    vcfg.initialBiasCam = hc::applyAxisMatrix(axisM, hc::Vec3(_hdr.biasX, _hdr.biasY, _hdr.biasZ));
+    // _hdr.biasX/Y/Z was stored in default camera frame; map back to iOS frame then apply synced axisM
+    double defM[9];
+    hc::getDefaultAxisMatrix(_sensor.isFrontCamera, defM);
+    const hc::Vec3 iosBias(
+        defM[0] * _hdr.biasX + defM[3] * _hdr.biasY + defM[6] * _hdr.biasZ,
+        defM[1] * _hdr.biasX + defM[4] * _hdr.biasY + defM[7] * _hdr.biasZ,
+        defM[2] * _hdr.biasX + defM[5] * _hdr.biasY + defM[8] * _hdr.biasZ
+    );
+    vcfg.initialBiasCam = hc::applyAxisMatrix(axisM, iosBias);
     for (int i = 0; i < 3; ++i) vcfg.scaleCam[i] = gyroScale[i];
     // IMPORTANT: Apply clockOffsetA_ms + manualTimeOffsetDeltaMs ONCE here (zero cancellation!)
     vcfg.clockOffsetA_sec = (clockOffsetA_ms + params.manualTimeOffsetDeltaMs) * 0.001;
@@ -1049,12 +1062,20 @@ void downsampleLumaBox(
         t2dRes.valid ? &t2dRes.shiftXBase : nullptr,
         t2dRes.valid ? &t2dRes.shiftYBase : nullptr,
         fillMode,
-        _params.userBaseZoom
+        _params.userBaseZoom,
+        _params.horizonMode
     );
 
     _frameCount = _traj.poses.size();
     _avgZoom = _warpResult.avgZoom;
-    _maxHorizonErrorDeg = _traj.maxHorizonErrorDeg;
+    double maxAdjHorErr = 0.0;
+    for (const auto &qAdj : _warpResult.adjustedSmoothQuats) {
+        maxAdjHorErr = std::max(
+            maxAdjHorErr,
+            std::fabs(hc::lie::computeRollErrorDeg(qAdj, hc::VQFEstimator::worldGravityDown(), _params.screenQuadrantDeg))
+        );
+    }
+    _maxHorizonErrorDeg = _warpResult.adjustedSmoothQuats.empty() ? _traj.maxHorizonErrorDeg : maxAdjHorErr;
     _valid = YES;
 
     if (!_device) {
@@ -1088,22 +1109,32 @@ void downsampleLumaBox(
         return NO;
     }
 
-    // Match closest PTS in _fRecs when ptsSec >= 0 (prevents frame-drop desync)
+    // Rebase 0-based AVAssetReader PTS onto mach_absolute_time sidecar PTS (prevents safeIdx = 0 freeze)
     size_t safeIdx = std::min<size_t>((size_t)frameIndex, _warpResult.frameLUTs.size() - 1);
     if (ptsSec >= 0.0 && !_fRecs.empty()) {
-        auto it = std::lower_bound(
-            _fRecs.begin(), _fRecs.end(), ptsSec,
-            [](const hc::HCFrameMetaRecord &r, double t) { return r.ptsSec < t; }
-        );
-        if (it == _fRecs.end()) {
-            safeIdx = _fRecs.size() - 1;
-        } else if (it == _fRecs.begin()) {
-            safeIdx = 0;
+        if (!_hasRenderPtsAnchor || frameIndex == 0) {
+            _renderPtsOffsetSec = _fRecs[0].ptsSec - ptsSec;
+            _hasRenderPtsAnchor = true;
+        }
+        const double mappedPtsSec = ptsSec + _renderPtsOffsetSec;
+        if (_fRecs.size() > 1 && frameIndex < _fRecs.size() &&
+            std::fabs(_fRecs[(size_t)frameIndex].ptsSec - mappedPtsSec) < 0.008) {
+            safeIdx = static_cast<size_t>(frameIndex);
         } else {
-            auto prevIt = it - 1;
-            safeIdx = (std::fabs(it->ptsSec - ptsSec) < std::fabs(prevIt->ptsSec - ptsSec))
-                ? static_cast<size_t>(it - _fRecs.begin())
-                : static_cast<size_t>(prevIt - _fRecs.begin());
+            auto it = std::lower_bound(
+                _fRecs.begin(), _fRecs.end(), mappedPtsSec,
+                [](const hc::HCFrameMetaRecord &r, double t) { return r.ptsSec < t; }
+            );
+            if (it == _fRecs.end()) {
+                safeIdx = _fRecs.size() - 1;
+            } else if (it == _fRecs.begin()) {
+                safeIdx = 0;
+            } else {
+                auto prevIt = it - 1;
+                safeIdx = (std::fabs(it->ptsSec - mappedPtsSec) < std::fabs(prevIt->ptsSec - mappedPtsSec))
+                    ? static_cast<size_t>(it - _fRecs.begin())
+                    : static_cast<size_t>(prevIt - _fRecs.begin());
+            }
         }
         safeIdx = std::min(safeIdx, _warpResult.frameLUTs.size() - 1);
     }

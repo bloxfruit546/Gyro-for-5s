@@ -413,11 +413,12 @@ bool CalibrationRefiner::pushDownsampledLumaFrame(
         firstFrameH_ = height;
     }
 
-    double expSec = 0.005;
+    double tCenter = ptsSec + 0.5 * 0.005 + 0.5 * header_.readoutTimeSec;
     if (frameIndex < frames_.size()) {
-        expSec = static_cast<double>(frames_[frameIndex].exposureSec);
+        tCenter = frames_[frameIndex].ptsSec
+            + 0.5 * static_cast<double>(frames_[frameIndex].exposureSec)
+            + 0.5 * header_.readoutTimeSec;
     }
-    const double tCenter = ptsSec + 0.5 * expSec + 0.5 * header_.readoutTimeSec;
 
     if (!hasPrev_) {
         VirtualGyroEngine::buildPyramid(luma, width, height, tCenter, prevPyr_);

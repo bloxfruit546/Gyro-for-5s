@@ -457,16 +457,17 @@ std::vector<VQFImuState> VQFEstimator::solveOfflineBatch(
         const double omegaYaw = std::fabs(wCorr[gIdx].dot(gCamApprox));
         const bool cornering = (config.corneringGuardEnabled && omegaYaw > config.corneringYawThreshold && magDev > 0.018);
         const bool restingNow = (wMagVal < config.restThresholdGyro && magDev < config.restThresholdAcc && jerk < 0.25);
+        const bool gravityAnchorNow = (!cornering && wMagVal < 0.20 && magDev < 0.04 && jerk < 1.0);
 
         if (cornering || aNorm < 1e-4) {
             wAcc[k] = 1e-5;
-        } else if (restingNow) {
-            wAcc[k] = 15.0; // Strong static gravity anchor
-            isRestSample[k] = 1;
+        } else if (gravityAnchorNow) {
+            wAcc[k] = 15.0; // Strong static/held-hand gravity anchor
+            isRestSample[k] = restingNow ? 1 : 0;
         } else {
-            const double tMag = std::exp(-(magDev * magDev) / (0.035 * 0.035));
-            const double tJerk = std::exp(-(jerk * jerk) / (1.4 * 1.4));
-            const double tRate = std::exp(-(wMagVal * wMagVal) / (0.65 * 0.65));
+            const double tMag = std::exp(-(magDev * magDev) / (0.055 * 0.055));
+            const double tJerk = std::exp(-(jerk * jerk) / (2.2 * 2.2));
+            const double tRate = std::exp(-(wMagVal * wMagVal) / (0.70 * 0.70));
             wAcc[k] = std::max(1e-5, std::min(1.0, tMag * tJerk * tRate));
         }
     }
@@ -492,10 +493,8 @@ std::vector<VQFImuState> VQFEstimator::solveOfflineBatch(
         }
     }
 
-    // 3. Stiff Bidirectional Zero-Phase Weighted LPF in almost-inertial frame (zero causal phase lag)
-    const double tauG = config.enableGatedMahony
-        ? std::max(6.0, config.tauAccSec * 2.5)
-        : std::max(14.0, config.tauAccSec * 4.0);
+    // 3. Zero-Phase Weighted LPF in almost-inertial frame (matches GyroStabilizer5s tauG = 3.0s, 12.0s in MotoMode)
+    const double tauG = (config.tauAccSec > 6.0) ? 12.0 : 3.0;
     std::vector<Vec3> gFwd(nA, gHuber);
     for (size_t k = 1; k < nA; ++k) {
         const double dtA = std::min(0.15, std::max(1e-4, aTs[k] - aTs[k - 1]));

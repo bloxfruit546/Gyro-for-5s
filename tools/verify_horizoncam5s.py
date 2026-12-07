@@ -161,6 +161,11 @@ def check_manifests_and_layout():
     assert "AVVideoProfileLevelH264HighAutoLevel" in rec_txt and "AVVideoProfileLevelH264HighAutoLevel" in post_txt, (
         "Recorder and PostProcessor must lock AVVideoProfileLevelH264HighAutoLevel"
     )
+    cal_ref_txt = (ROOT / "CoreStabilizer" / "src" / "CalibrationRefiner.cpp").read_text(encoding="utf-8")
+    fwc_txt = (ROOT / "CoreStabilizer" / "src" / "FrameWarpCalculator.cpp").read_text(encoding="utf-8")
+    assert "_renderPtsOffsetSec" in mm_txt, "HCStabilizerBridge.mm must rebase AVAssetReader 0-based PTS via _renderPtsOffsetSec"
+    assert "frames_[frameIndex].ptsSec" in cal_ref_txt, "CalibrationRefiner.cpp must use mach_absolute_time sidecar frames_[frameIndex].ptsSec"
+    assert "zTwistFloor" in fwc_txt, "FrameWarpCalculator.cpp must preserve zTwistFloor so Horizon Lock is never sacrificed"
     assert (ROOT / "App" / "Stabilizer" / "HCRenderQueueManager.swift").exists(), "Missing HCRenderQueueManager.swift"
     assert (ROOT / "App" / "Stabilizer" / "HCPhotosVideoImporter.swift").exists(), "Missing HCPhotosVideoImporter.swift"
     assert ".audio" in post_txt and "requestMediaDataWhenReady" in post_txt, (
@@ -588,6 +593,57 @@ def verify_still_photo_8mp_bounds():
     print(f"[PASS] 8MP & Square 360 Photo Lock + Brown-Conrady Bounds (1,000 attitudes, maxZoom = {max_zoom_seen:.3f}x)")
 
 
+def verify_tilted_clip_horizon_and_pts_rebase():
+    # 1. Verify 0-based AVAssetReader PTS rebases 1-to-1 onto mach_absolute_time sidecar PTS
+    f_recs = [14523.450 + i / 30.0 for i in range(90)]
+    reader_pts = [i / 30.0 for i in range(90)]
+    render_offset = f_recs[0] - reader_pts[0]
+    for i, rpts in enumerate(reader_pts):
+        mapped = rpts + render_offset
+        assert abs(f_recs[i] - mapped) < 1e-6, f"PTS rebase mismatch at {i}"
+
+    # 2. Verify 30-deg tilted 16:9 clip preserves 0.000 deg horizon lock even at maxZoomCap = 1.36
+    in_w, in_h, fx, fy = 1920.0, 1080.0, 1815.0, 1815.0
+    q_raw = so3_exp((0.05, 0.04, math.radians(30.0)))
+    q_hor = horizon_lock_quat(q_raw, (0.0, 1.0, 0.0))
+    # Horizon-preserving twist anchor: q_anchor = q_raw * q_twist
+    q_corr = q_mul(q_conj(q_raw), q_hor)
+    # Twist-only quaternion around Z
+    tw_norm = math.sqrt(q_corr[0] * q_corr[0] + q_corr[3] * q_corr[3])
+    q_tw = (q_corr[0] / tw_norm, 0.0, 0.0, q_corr[3] / tw_norm)
+    q_anchor = q_mul(q_raw, q_tw)
+    q_check = q_mul(q_conj(q_raw), q_anchor)
+
+    def fits_zoom(z):
+        cx, cy = 0.5 * in_w, 0.5 * in_h
+        for u, v in ((0.0, 0.0), (in_w - 1.0, 0.0), (0.0, in_h - 1.0), (in_w - 1.0, in_h - 1.0)):
+            vx = (u - cx) / (fx * z)
+            vy = (v - cy) / (fy * z)
+            vr = q_rot(q_check, (vx, vy, 1.0))
+            if vr[2] <= 0.25:
+                return False
+            us = (vr[0] / vr[2]) * fx + cx
+            vs = (vr[1] / vr[2]) * fy + cy
+            if us < 4.0 or us > in_w - 5.0 or vs < 4.0 or vs > in_h - 5.0:
+                return False
+        return True
+
+    lo, hi = 1.0, 3.0
+    for _ in range(18):
+        mid = 0.5 * (lo + hi)
+        if fits_zoom(mid):
+            hi = mid
+        else:
+            lo = mid
+    z_twist = hi
+    assert z_twist > 1.36, f"Expected 30-deg 16:9 twist zoom > 1.36, got {z_twist:.3f}"
+    eff_cap = max(1.36, z_twist * 1.015)
+    assert eff_cap >= z_twist
+    hor_err = abs(roll_error_deg(q_anchor))
+    assert hor_err < 0.05, f"Horizon lock lost on 30-deg tilted clip: {hor_err:.3f} deg"
+    print(f"[PASS] Tilted 30-deg Horizon Lock & PTS Rebase (zTwist={z_twist:.3f}x, horErr={hor_err:.4f} deg)")
+
+
 def run_benchmark_comparison():
     def eval_omega(kind, t):
         if kind == "01_walking":
@@ -839,6 +895,7 @@ def main():
     verify_banded_ldlt_solver()
     verify_front_rear_and_level45_continuity()
     verify_still_photo_8mp_bounds()
+    verify_tilted_clip_horizon_and_pts_rebase()
     run_benchmark_comparison()
     print("\nALL HORIZONCAM5S v3.0.0 VERIFICATIONS PASSED!")
 

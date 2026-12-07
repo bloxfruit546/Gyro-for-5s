@@ -109,6 +109,8 @@ final class HCCameraController: NSObject {
     override init() {
         let sc = HCSensorConfigObjC()
         let sp = HCStabilizeParamsObjC()
+        self.currentPreset.apply(to: sp)
+        sp.horizonMode = self.currentHorizonMode
         self.activeSensorConfig = sc
         self.activeStabilizeParams = sp
         self.stabilizerBridge = HCLiveStabilizerSessionBridge(sensorConfig: sc, params: sp)

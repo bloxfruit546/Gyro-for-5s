@@ -245,7 +245,8 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
     const std::vector<double>* residualShiftX,
     const std::vector<double>* residualShiftY,
     EdgeFillMode edgeFillMode,
-    double userBaseZoom
+    double userBaseZoom,
+    HorizonMode horizonMode
 ) {
     WarpComputationResult res;
     const size_t n = traj.poses.size();
@@ -293,21 +294,43 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
         return std::max(baseZoom, zReq);
     };
 
-    // Step 1: Smooth Iterative Trajectory Pull-back including RS top/bot slices & 2D shift
+    // Step 1: Horizon-Preserving Iterative Trajectory Pull-back (never sacrifices horizon roll!)
     std::vector<Quat> adjustedSmooth(n);
-    for (size_t i = 0; i < n; ++i) adjustedSmooth[i] = traj.poses[i].qSmooth;
+    std::vector<Quat> qAnchor(n);
+    std::vector<Quat> qSavedTwist(n, Quat::identity());
+    std::vector<double> zTwistFloor(n, baseZoom);
+    const Vec3 zAxis(0.0, 0.0, 1.0);
+    const bool keepHorizonRoll = (horizonMode != HorizonMode::Off);
+
+    for (size_t i = 0; i < n; ++i) {
+        adjustedSmooth[i] = traj.poses[i].qSmooth;
+        if (keepHorizonRoll) {
+            const Quat qCorrFull = (traj.poses[i].qRawMid.conjugate() * adjustedSmooth[i]).normalized();
+            Quat qSw, qTw;
+            lie::decomposeSwingTwist(qCorrFull, zAxis, qSw, qTw);
+            qSavedTwist[i] = qTw;
+            qAnchor[i] = (traj.poses[i].qRawMid * qTw).normalized();
+            zTwistFloor[i] = evalSliceZoom(i, qAnchor[i], getShift(i));
+        } else {
+            qAnchor[i] = traj.poses[i].qRawMid;
+            zTwistFloor[i] = baseZoom;
+        }
+    }
 
     if (effMaxZoom > 1.0) {
         std::vector<double> pullFactor(n, 1.0);
+        bool anyPull = false;
         for (size_t i = 0; i < n; ++i) {
             const auto shift = getShift(i);
             const double zReq = evalSliceZoom(i, adjustedSmooth[i], shift);
-            if (zReq > effMaxZoom) {
+            const double effFrameCap = std::min(2.35, std::max(effMaxZoom, zTwistFloor[i] * 1.015));
+            if (zReq > effFrameCap) {
+                anyPull = true;
                 double lo = 0.0, hi = 1.0;
                 for (int iter = 0; iter < 12; ++iter) {
                     const double mid = 0.5 * (lo + hi);
-                    const Quat qTest = Quat::slerp(traj.poses[i].qRawMid, adjustedSmooth[i], mid);
-                    if (evalSliceZoom(i, qTest, shift) <= effMaxZoom) {
+                    const Quat qTest = Quat::slerp(qAnchor[i], adjustedSmooth[i], mid);
+                    if (evalSliceZoom(i, qTest, shift) <= effFrameCap) {
                         lo = mid;
                     } else {
                         hi = mid;
@@ -316,17 +339,52 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
                 pullFactor[i] = lo;
             }
         }
-        const double alphaPull = std::exp(-dt / 0.50);
-        for (size_t i = 1; i < n; ++i) {
-            pullFactor[i] = std::min(pullFactor[i], alphaPull * pullFactor[i - 1] + (1.0 - alphaPull) * pullFactor[i]);
-        }
-        for (size_t i = n - 1; i > 0; --i) {
-            const size_t idx = i - 1;
-            pullFactor[idx] = std::min(pullFactor[idx], alphaPull * pullFactor[idx + 1] + (1.0 - alphaPull) * pullFactor[idx]);
-        }
-        for (size_t i = 0; i < n; ++i) {
-            if (pullFactor[i] < 0.9999) {
-                adjustedSmooth[i] = Quat::slerp(traj.poses[i].qRawMid, adjustedSmooth[i], pullFactor[i]);
+        if (anyPull) {
+            const double alphaPull = std::exp(-dt / 0.50);
+            for (size_t i = 1; i < n; ++i) {
+                pullFactor[i] = std::min(pullFactor[i], alphaPull * pullFactor[i - 1] + (1.0 - alphaPull) * pullFactor[i]);
+            }
+            for (size_t i = n - 1; i > 0; --i) {
+                const size_t idx = i - 1;
+                pullFactor[idx] = std::min(pullFactor[idx], alphaPull * pullFactor[idx + 1] + (1.0 - alphaPull) * pullFactor[idx]);
+            }
+
+            std::vector<double> vx(n, 0.0), vy(n, 0.0), vz(n, 0.0);
+            for (size_t i = 0; i < n; ++i) {
+                if (pullFactor[i] < 0.9999) {
+                    const Vec3 vPull = lie::logSO3((adjustedSmooth[i].conjugate() * qAnchor[i]).normalized());
+                    const double pull = 1.0 - pullFactor[i];
+                    vx[i] = vPull.x * pull;
+                    vy[i] = vPull.y * pull;
+                    vz[i] = vPull.z * pull;
+                }
+            }
+            const double sigma = 8.0;
+            const int kRad = 16;
+            std::vector<double> sx(n, 0.0), sy(n, 0.0), sz(n, 0.0);
+            for (size_t i = 0; i < n; ++i) {
+                double wSum = 0.0;
+                double ax = 0.0, ay = 0.0, az = 0.0;
+                for (int k = -kRad; k <= kRad; ++k) {
+                    const int idx = std::min(static_cast<int>(n) - 1, std::max(0, static_cast<int>(i) + k));
+                    const double w = std::exp(-0.5 * static_cast<double>(k * k) / (sigma * sigma));
+                    ax += vx[static_cast<size_t>(idx)] * w;
+                    ay += vy[static_cast<size_t>(idx)] * w;
+                    az += vz[static_cast<size_t>(idx)] * w;
+                    wSum += w;
+                }
+                const double invW = 1.0 / std::max(wSum, 1e-9);
+                sx[i] = ax * invW; sy[i] = ay * invW; sz[i] = az * invW;
+            }
+            for (size_t i = 0; i < n; ++i) {
+                Quat qPulled = (adjustedSmooth[i] * lie::expSO3(Vec3(sx[i], sy[i], sz[i]))).normalized();
+                if (keepHorizonRoll) {
+                    const Quat qCorrCur = (traj.poses[i].qRawMid.conjugate() * qPulled).normalized();
+                    Quat qSwCur, qTwCur;
+                    lie::decomposeSwingTwist(qCorrCur, zAxis, qSwCur, qTwCur);
+                    qPulled = (traj.poses[i].qRawMid * qSwCur * qSavedTwist[i]).normalized();
+                }
+                adjustedSmooth[i] = qPulled;
             }
         }
     }
@@ -406,12 +464,16 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
     for (size_t i = 0; i < n; ++i) {
         const auto shift = getShift(i);
         double zFinal = zSmooth[i];
-        if (edgeFillMode == EdgeFillMode::StandardCrop) {
+        if (edgeFillMode == EdgeFillMode::StandardCrop || edgeFillMode == EdgeFillMode::MirrorEdge) {
             // Strict zero-black-corner guarantee: never clamp below zMin[i]
             zFinal = std::max(zMin[i], zFinal);
-        } else if (effMaxZoom > 1.0) {
-            zFinal = std::min(zFinal, effMaxZoom);
-            zFinal = std::max(baseZoom, zFinal);
+        } else {
+            // TemporalFullFrame: allow at most 3.5% temporal edge recovery while NEVER clipping horizon roll zoom floor
+            const double safeTemporalFloor = std::max(baseZoom, std::max(zTwistFloor[i], zMin[i] * 0.965));
+            if (effMaxZoom > 1.0) {
+                zFinal = std::min(zFinal, std::max(effMaxZoom, safeTemporalFloor));
+            }
+            zFinal = std::max(safeTemporalFloor, zFinal);
         }
         finalZooms[i] = zFinal;
 
