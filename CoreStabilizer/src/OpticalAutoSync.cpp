@@ -280,35 +280,6 @@ Vec3 integrateAverageRawGyro(const std::vector<HCImuSampleRecord>& gyro, double 
     return integral * (1.0 / (t1 - t0));
 }
 
-struct AxisCandidate {
-    double m[9];
-};
-
-std::array<AxisCandidate, 8> buildAxisCandidates(bool isFrontCamera) {
-    if (isFrontCamera) {
-        return {{
-            {{ 0,  1,  0, -1,  0,  0,  0,  0,  1}}, // Default front camera
-            {{ 0, -1,  0, -1,  0,  0,  0,  0, -1}},
-            {{ 0,  1,  0,  1,  0,  0,  0,  0, -1}},
-            {{ 0, -1,  0,  1,  0,  0,  0,  0,  1}},
-            {{ 1,  0,  0,  0, -1,  0,  0,  0, -1}},
-            {{-1,  0,  0,  0,  1,  0,  0,  0, -1}},
-            {{ 1,  0,  0,  0,  1,  0,  0,  0,  1}},
-            {{-1,  0,  0,  0, -1,  0,  0,  0,  1}},
-        }};
-    }
-    return {{
-        {{ 0, -1,  0, -1,  0,  0,  0,  0, -1}}, // Default rear camera (.landscapeRight)
-        {{ 0,  1,  0,  1,  0,  0,  0,  0, -1}},
-        {{ 0, -1,  0,  1,  0,  0,  0,  0,  1}},
-        {{ 0,  1,  0, -1,  0,  0,  0,  0,  1}},
-        {{ 1,  0,  0,  0, -1,  0,  0,  0, -1}},
-        {{-1,  0,  0,  0,  1,  0,  0,  0, -1}},
-        {{ 1,  0,  0,  0,  1,  0,  0,  0,  1}},
-        {{-1,  0,  0,  0, -1,  0,  0,  0,  1}},
-    }};
-}
-
 } // namespace
 
 const std::vector<AxisPreset>& OpticalAutoSync::getAxisPresets(bool isFrontCamera) {
@@ -429,7 +400,6 @@ OpticalAutoSyncResult OpticalAutoSync::solve(
 
     int bestPreset = 0;
     double bestScore = -1.0;
-    double bestRawNCC = -1.0;
     double bestCoarseOffset = 0.0;
 
     for (int pIdx = 0; pIdx < 8; ++pIdx) {
@@ -438,7 +408,6 @@ OpticalAutoSyncResult OpticalAutoSync::solve(
             const double score = ncc + (pIdx == 0 ? 0.015 : 0.0);
             if (score > bestScore) {
                 bestScore = score;
-                bestRawNCC = ncc;
                 bestPreset = pIdx;
                 bestCoarseOffset = off;
             }

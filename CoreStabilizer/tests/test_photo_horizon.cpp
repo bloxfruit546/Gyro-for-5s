@@ -51,14 +51,18 @@ int main() {
         // Upright Portrait Rear camera: aCam = (+1, 0, 0) -> quadrantDeg = 90
         const hc::Vec3 aRearPortrait = hc::mapIOSImuToCameraFrame(hc::Vec3(0.0, -1.0, 0.0), false);
         assert(std::fabs(aRearPortrait.x - 1.0) < 1e-6);
-        const double rearRoll = hc::lie::computeViewfinderRollDeg(aRearPortrait, gWorld, false);
+        assert(hc::lie::detectGravityQuadrantDeg(aRearPortrait) == 90);
+        const hc::Quat qRearWC = hc::Quat::fromTwoVectors(aRearPortrait, gWorld);
+        const double rearRoll = hc::lie::computeViewfinderRollDeg(qRearWC, gWorld, 90, false);
         assert(std::fabs(rearRoll) < 1e-6);
         assert(std::fabs(hc::lie::uiIconRotationRadForQuadrant(90, false)) < 1e-6);
 
         // Upright Portrait Front camera: aCam = (-1, 0, 0) -> quadrantDeg = 270
         const hc::Vec3 aFrontPortrait = hc::mapIOSImuToCameraFrame(hc::Vec3(0.0, -1.0, 0.0), true);
         assert(std::fabs(aFrontPortrait.x - (-1.0)) < 1e-6);
-        const double frontRoll = hc::lie::computeViewfinderRollDeg(aFrontPortrait, gWorld, true);
+        assert(hc::lie::detectGravityQuadrantDeg(aFrontPortrait) == 270);
+        const hc::Quat qFrontWC = hc::Quat::fromTwoVectors(aFrontPortrait, gWorld);
+        const double frontRoll = hc::lie::computeViewfinderRollDeg(qFrontWC, gWorld, 270, true);
         assert(std::fabs(frontRoll) < 1e-6);
         assert(std::fabs(hc::lie::uiIconRotationRadForQuadrant(270, true)) < 1e-6);
     }
@@ -85,8 +89,9 @@ int main() {
             );
             assert(res.zoomUsed >= 1.0 && res.zoomUsed <= 2.8);
             assert(res.mirrorOutputHoriz == prof.isFrontCamera);
-            assert(checkHomographyCornersInBounds(res.sliceH[0], res.targetOutWidth, res.targetOutHeight, prof));
-            assert(checkHomographyCornersInBounds(res.sliceH[hc::kWarpRollingShutterSlices - 1], res.targetOutWidth, res.targetOutHeight, prof));
+            assert(res.targetOutWidth == prof.outHeight && res.targetOutHeight == prof.outWidth);
+            assert(checkHomographyCornersInBounds(res.sliceH[0], prof.outWidth, prof.outHeight, prof));
+            assert(checkHomographyCornersInBounds(res.sliceH[hc::kWarpRollingShutterSlices - 1], prof.outWidth, prof.outHeight, prof));
         }
     }
 

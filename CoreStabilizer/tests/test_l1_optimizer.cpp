@@ -118,13 +118,15 @@ int main() {
 
     // 3. Level45 C^1 continuity across +-180 deg wrap (zero sign flip / discontinuity)
     {
+        const hc::Vec3 gWorld(0.0, 1.0, 0.0);
         double maxStepDeg = 0.0;
         hc::Quat prevQ = hc::Quat::identity();
         bool hasPrev = false;
         for (int deg2 = -360; deg2 <= 360; ++deg2) {
             const double rollRad = (deg2 * 0.5) * kPi / 180.0;
             const hc::Quat qRaw = hc::lie::expSO3(hc::Vec3(0.0, 0.0, rollRad));
-            const hc::Quat qLvl = hc::lie::computeLevel45Quat(qRaw, hc::Vec3(0.0, 1.0, 0.0), 1.0, 0.0, 90);
+            const hc::Quat qHorFull = hc::lie::computeHorizonLockedQuat(qRaw, gWorld, 0, 0.0);
+            const hc::Quat qLvl = hc::lie::computeLevel45Quat(qRaw, qHorFull, 1.0);
             if (hasPrev) {
                 const double stepDeg = hc::lie::logSO3(prevQ.conjugate() * qLvl).norm() * 180.0 / kPi;
                 if (stepDeg > maxStepDeg) maxStepDeg = stepDeg;
@@ -133,10 +135,12 @@ int main() {
             hasPrev = true;
         }
         assert(maxStepDeg < 2.0);
+        const hc::Quat qRawNeg180 = hc::lie::expSO3(hc::Vec3(0.0, 0.0, -kPi));
+        const hc::Quat qRawPos1795 = hc::lie::expSO3(hc::Vec3(0.0, 0.0, 179.5 * kPi / 180.0));
         const hc::Quat qNeg180 = hc::lie::computeLevel45Quat(
-            hc::lie::expSO3(hc::Vec3(0.0, 0.0, -kPi)), hc::Vec3(0.0, 1.0, 0.0), 1.0, 0.0, 90);
+            qRawNeg180, hc::lie::computeHorizonLockedQuat(qRawNeg180, gWorld, 0, 0.0), 1.0);
         const hc::Quat qPos1795 = hc::lie::computeLevel45Quat(
-            hc::lie::expSO3(hc::Vec3(0.0, 0.0, 179.5 * kPi / 180.0)), hc::Vec3(0.0, 1.0, 0.0), 1.0, 0.0, 90);
+            qRawPos1795, hc::lie::computeHorizonLockedQuat(qRawPos1795, gWorld, 0, 0.0), 1.0);
         const double wrapStepDeg = hc::lie::logSO3(qNeg180.conjugate() * qPos1795).norm() * 180.0 / kPi;
         assert(wrapStepDeg < 0.6);
     }
