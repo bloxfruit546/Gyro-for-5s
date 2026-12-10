@@ -242,10 +242,20 @@ void TranslationalStabilizer2D::feedLumaFrame(size_t frameIndex, const uint8_t* 
 
     const size_t nTraj = rawQuats_.size();
     Quat qCorr = Quat::identity();
+    double estOmega = 0.0;
     if (nTraj > 0 && frameIndex > 0) {
         const size_t qCur = std::min(frameIndex, nTraj - 1);
         const size_t qPrev = std::min(frameIndex - 1, nTraj - 1);
         qCorr = (rawQuats_[qCur].conjugate() * rawQuats_[qPrev]).normalized();
+        const double stepAngle = lie::geodesicAngle(rawQuats_[qPrev], rawQuats_[qCur]);
+        estOmega = stepAngle * ((profile_.nominalFps > 1.0) ? profile_.nominalFps : 30.0);
+    }
+
+    if (estOmega >= 1.35) {
+        prevRect_ = scratchDown_;
+        prevMask_.assign(static_cast<size_t>(rectW_ * rectH_), 1);
+        hasPrev_ = true;
+        return;
     }
 
     const double scaleX = static_cast<double>(rectW_) / static_cast<double>(profile_.inWidth);
@@ -394,7 +404,8 @@ void TranslationalStabilizer2D::feedLumaFrame(size_t frameIndex, const uint8_t* 
                     }
                 }
                 if (sumW > 1e-6) {
-                    deltas_[frameIndex] = {sumU / sumW, sumV / sumW, 1.0};
+                    const double atten = (estOmega > 0.65) ? std::max(0.0, (1.35 - estOmega) / 0.70) : 1.0;
+                    deltas_[frameIndex] = {(sumU / sumW) * atten, (sumV / sumW) * atten, 1.0};
                 }
             }
         }
@@ -466,7 +477,7 @@ Translational2DResult TranslationalStabilizer2D::finalize(double nominalFps) con
             sx = 0.0;
             sy = 0.0;
         } else {
-            constexpr double kMaxClamp = 24.0;
+            constexpr double kMaxClamp = 14.0;
             if (mag > kMaxClamp) {
                 const double sc = kMaxClamp / mag;
                 sx *= sc;

@@ -27,6 +27,11 @@ double computeAccelTrustWeight(
     if (omegaMag < 0.18 && magDev < 0.035 && accJerk < 1.0) {
         return 8.0;
     }
+    if (!cfg.corneringGuardEnabled && accNorm < 2.6) {
+        const double wMag = (magDev <= 0.025) ? 1.0 : std::max(0.25, 1.0 - (magDev - 0.025) / 0.25);
+        const double wJerk = (accJerk <= 1.0) ? 1.0 : std::max(0.25, 1.0 - (accJerk - 1.0) / 5.0);
+        return std::max(0.25, wMag * wJerk);
+    }
     if (omegaMag <= 0.65 && magDev <= maxMagDev && accJerk <= maxJerk) {
         const double wMag = (magDev <= 0.025) ? 1.0 : (1.0 - (magDev - 0.025) / (maxMagDev - 0.025));
         const double wJerk = (accJerk <= 1.0) ? 1.0 : (1.0 - (accJerk - 1.0) / (maxJerk - 1.0));
@@ -168,12 +173,13 @@ void VQFEstimator::pushAccelIOS(double timestampSec, double ax, double ay, doubl
         accRestAccumSec_ = 0.0;
     }
 
-    // Transform accel measurement into the almost-inertial frame via qGyro_
-    const Vec3 aInertial = qGyro_.rotateVector(aCam * (1.0 / aNorm));
+    // Transform un-normalized soft-clamped accel measurement into the almost-inertial frame via qGyro_
+    const Vec3 aClamped = (aNorm > 2.8) ? (aCam * (2.8 / aNorm)) : aCam;
+    const Vec3 aInertial = qGyro_.rotateVector(aClamped);
 
     if (!hasInitInc_) {
         hasInitInc_ = true;
-        gAlmostInertial_ = aInertial;
+        gAlmostInertial_ = (aInertial.normSquared() > 1e-8) ? aInertial.normalized() : worldGravityDown();
         qInc_ = Quat::fromTwoVectors(gAlmostInertial_, worldGravityDown());
         return;
     }
@@ -187,11 +193,12 @@ void VQFEstimator::pushAccelIOS(double timestampSec, double ax, double ay, doubl
     const double tauEff = std::max(0.15, config_.tauAccSec / wTrust);
     const double alpha = std::exp(-dtA / tauEff);
 
-    gAlmostInertial_ = (gAlmostInertial_ * alpha + aInertial * (1.0 - alpha)).normalized();
+    gAlmostInertial_ = gAlmostInertial_ * alpha + aInertial * (1.0 - alpha);
+    const Vec3 gUnit = (gAlmostInertial_.normSquared() > 0.0225) ? gAlmostInertial_.normalized() : worldGravityDown();
 
-    // Update inclination quaternion qInc_ so qInc_ * gAlmostInertial_ == (0, 1, 0)
+    // Update inclination quaternion qInc_ so qInc_ * gUnit == (0, 1, 0)
     // Apply via gentle geodesic step to avoid high-frequency tilt jitter
-    const Quat qTargetInc = Quat::fromTwoVectors(gAlmostInertial_, worldGravityDown());
+    const Quat qTargetInc = Quat::fromTwoVectors(gUnit, worldGravityDown());
     const double incBlend = std::min(1.0, 1.0 - std::exp(-dtA * wTrust * 1.8));
     qInc_ = Quat::slerp(qInc_, qTargetInc, incBlend);
 }
@@ -321,20 +328,23 @@ std::vector<VQFImuState> VQFEstimator::solveOfflineBatch(
 
     const size_t nA = std::min(accelTs.size(), accelCam.size());
 
-    // Apply linear clock drift correction: t_corr = t_raw - (offsetA + offsetB * (t_raw - t_ref))
+    // Apply exact linear clock drift inversion: t_corr = t_ref + (t_raw - t_ref - offsetA) / (1 + offsetB)
     std::vector<double> gTs(nG);
-    const double tRef = gyroTs[0];
+    const double tRef = config.hasClockRefSec ? config.clockRefSec : gyroTs[0];
+    const double denomDrift = std::max(0.5, 1.0 + config.clockDriftB_secPerSec);
     for (size_t i = 0; i < nG; ++i) {
-        gTs[i] = gyroTs[i] - (config.clockOffsetA_sec + config.clockDriftB_secPerSec * (gyroTs[i] - tRef));
+        gTs[i] = tRef + (gyroTs[i] - tRef - config.clockOffsetA_sec) / denomDrift;
     }
     std::vector<double> aTs(nA);
     for (size_t k = 0; k < nA; ++k) {
-        aTs[k] = accelTs[k] - (config.clockOffsetA_sec + config.clockDriftB_secPerSec * (accelTs[k] - tRef));
+        aTs[k] = tRef + (accelTs[k] - tRef - config.clockOffsetA_sec) / denomDrift;
     }
 
-    // 0. Always refine stationary rest-bias across the full clip in the synced camera frame;
-    //    fall back to config.initialBiasCam only if < 0.35s of static segments exist.
+    // 0. Refine stationary rest-bias across the full clip in the synced camera frame;
+    //    if biasAlreadyRefined is set, require >= 0.80s static segment and >= 60 samples to override.
     Vec3 effectiveBias = config.initialBiasCam;
+    const double minStillSpan = config.biasAlreadyRefined ? 0.80 : 0.35;
+    const size_t minStillSamples = config.biasAlreadyRefined ? 60 : 20;
     if (nG > 35 && nA > 20) {
         Vec3 restSum(0.0, 0.0, 0.0);
         size_t restTotal = 0;
@@ -358,7 +368,7 @@ std::vector<VQFImuState> VQFEstimator::solveOfflineBatch(
                     segStart = i;
                 }
             } else if (inSeg) {
-                if ((gTs[i - 1] - gTs[segStart]) >= 0.35) {
+                if ((gTs[i - 1] - gTs[segStart]) >= minStillSpan) {
                     for (size_t k = segStart; k < i; ++k) {
                         restSum = restSum + gyroCam[k];
                         ++restTotal;
@@ -367,46 +377,52 @@ std::vector<VQFImuState> VQFEstimator::solveOfflineBatch(
                 inSeg = false;
             }
         }
-        if (inSeg && (gTs[nG - 1] - gTs[segStart]) >= 0.35) {
+        if (inSeg && (gTs[nG - 1] - gTs[segStart]) >= minStillSpan) {
             for (size_t k = segStart; k < nG; ++k) {
                 restSum = restSum + gyroCam[k];
                 ++restTotal;
             }
         }
-        if (restTotal >= 20) {
+        if (restTotal >= minStillSamples) {
             effectiveBias = restSum * (1.0 / static_cast<double>(restTotal));
         }
     }
 
-    // 1. Apply bias + scale calibration, zero-phase MEMS noise LPF, and 4th-order Magnus integration
+    // 1. Apply bias + scale calibration, zero-phase MEMS noise LPF (fc=42/45Hz if fs>95Hz), and 4th-order Magnus integration
     std::vector<Vec3> wCorr(nG);
     std::vector<Quat> qGyro(nG, Quat::identity());
-    double dtSum = 0.0;
     const double sx = (std::fabs(config.scaleCam[0]) > 0.1) ? config.scaleCam[0] : 1.0;
     const double sy = (std::fabs(config.scaleCam[1]) > 0.1) ? config.scaleCam[1] : 1.0;
     const double sz = (std::fabs(config.scaleCam[2]) > 0.1) ? config.scaleCam[2] : 1.0;
-    for (size_t i = 0; i < nG; ++i) {
-        wCorr[i] = Vec3(
-            (gyroCam[i].x - effectiveBias.x) / sx,
-            (gyroCam[i].y - effectiveBias.y) / sy,
-            (gyroCam[i].z - effectiveBias.z) / sz
-        );
-        if (i > 0) {
-            dtSum += std::min(0.15, std::max(1e-6, gTs[i] - gTs[i - 1]));
+
+    auto integrateWithBias = [&](const Vec3& biasVec) {
+        double dtSum = 0.0;
+        for (size_t i = 0; i < nG; ++i) {
+            wCorr[i] = Vec3(
+                (gyroCam[i].x - biasVec.x) / sx,
+                (gyroCam[i].y - biasVec.y) / sy,
+                (gyroCam[i].z - biasVec.z) / sz
+            );
+            if (i > 0) {
+                dtSum += std::min(0.15, std::max(1e-6, gTs[i] - gTs[i - 1]));
+            }
         }
-    }
-    if (nG >= 24 && dtSum > 1e-5) {
-        const double fsG = static_cast<double>(nG - 1) / dtSum;
-        if (fsG > 85.0) {
-            const double fc = (config.tauAccSec > 6.0) ? 45.0 : 30.0;
-            zeroPhaseButterworthVec3(wCorr, fsG, fc);
+        if (nG >= 24 && dtSum > 1e-5) {
+            const double fsG = static_cast<double>(nG - 1) / dtSum;
+            if (fsG > 95.0) {
+                const double fc = (config.tauAccSec > 6.0) ? 45.0 : 42.0;
+                zeroPhaseButterworthVec3(wCorr, fsG, fc);
+            }
         }
-    }
-    for (size_t i = 1; i < nG; ++i) {
-        const double dt = std::min(0.15, std::max(1e-6, gTs[i] - gTs[i - 1]));
-        const Vec3 wMid = (wCorr[i - 1] + wCorr[i]) * 0.5;
-        qGyro[i] = lie::integrateMagnus4(qGyro[i - 1], wCorr[i - 1], wMid, wCorr[i], dt);
-    }
+        qGyro[0] = Quat::identity();
+        for (size_t i = 1; i < nG; ++i) {
+            const double dt = std::min(0.15, std::max(1e-6, gTs[i] - gTs[i - 1]));
+            const Vec3 wMid = (wCorr[i - 1] + wCorr[i]) * 0.5;
+            qGyro[i] = lie::integrateMagnus4(qGyro[i - 1], wCorr[i - 1], wMid, wCorr[i], dt);
+        }
+    };
+
+    integrateWithBias(effectiveBias);
 
     if (nA == 0) {
         for (size_t i = 0; i < nG; ++i) {
@@ -418,107 +434,254 @@ std::vector<VQFImuState> VQFEstimator::solveOfflineBatch(
         return out;
     }
 
-    // 2. Transform ALL accelerometer samples into the qGyro almost-inertial frame & compute bounded trust weights
-    std::vector<Vec3> aInertial(nA);
+    // 2. Transform UN-NORMALIZED soft-clamped accel samples into qGyro frame & run Linear Zero-Phase LPF
+    const bool isMoto = (config.corneringGuardEnabled && config.tauAccSec > 6.0);
+    std::vector<Vec3> aRawI(nA);
     std::vector<double> wAcc(nA, 1e-5);
     std::vector<uint8_t> isRestSample(nA, 0);
-    size_t gIdx = 0;
-    Vec3 gMeanRaw(0.0, 0.0, 0.0);
-    for (size_t k = 0; k < nA; ++k) {
-        while (gIdx + 1 < nG && std::fabs(gTs[gIdx + 1] - aTs[k]) <= std::fabs(gTs[gIdx] - aTs[k])) {
-            ++gIdx;
-        }
-        const Vec3& a = accelCam[k];
-        const double aNorm = a.norm();
-        if (aNorm > 1e-4) {
-            aInertial[k] = qGyro[gIdx].rotateVector(a * (1.0 / aNorm));
-            gMeanRaw = gMeanRaw + aInertial[k];
-        } else {
-            aInertial[k] = Vec3(0.0, 1.0, 0.0);
-        }
-    }
-    const Vec3 gApproxInertial = (gMeanRaw.normSquared() > 1e-8) ? gMeanRaw.normalized() : Vec3(0.0, 1.0, 0.0);
+    std::vector<Vec3> gSmooth(nA, Vec3(0.0, 1.0, 0.0));
 
-    gIdx = 0;
-    for (size_t k = 0; k < nA; ++k) {
-        while (gIdx + 1 < nG && std::fabs(gTs[gIdx + 1] - aTs[k]) <= std::fabs(gTs[gIdx] - aTs[k])) {
-            ++gIdx;
-        }
-        const Vec3& a = accelCam[k];
-        const double aNorm = a.norm();
-        double jerk = 0.0;
-        if (k > 0) {
-            const double dtA = std::max(1e-4, aTs[k] - aTs[k - 1]);
-            jerk = (a - accelCam[k - 1]).norm() / dtA;
-        }
-        const double magDev = std::fabs(aNorm - 1.0);
-        const double wMagVal = wCorr[gIdx].norm();
-        const Vec3 gCamApprox = qGyro[gIdx].conjugate().rotateVector(gApproxInertial).normalized();
-        const double omegaYaw = std::fabs(wCorr[gIdx].dot(gCamApprox));
-        const bool cornering = (config.corneringGuardEnabled && omegaYaw > config.corneringYawThreshold && magDev > 0.018);
-        const bool restingNow = (wMagVal < config.restThresholdGyro && magDev < config.restThresholdAcc && jerk < 0.25);
-        const bool gravityAnchorNow = (!cornering && wMagVal < 0.20 && magDev < 0.04 && jerk < 1.0);
-
-        if (cornering || aNorm < 1e-4) {
-            wAcc[k] = 1e-5;
-        } else if (gravityAnchorNow) {
-            wAcc[k] = 15.0; // Strong static/held-hand gravity anchor
-            isRestSample[k] = restingNow ? 1 : 0;
-        } else {
-            const double tMag = std::exp(-(magDev * magDev) / (0.055 * 0.055));
-            const double tJerk = std::exp(-(jerk * jerk) / (2.2 * 2.2));
-            const double tRate = std::exp(-(wMagVal * wMagVal) / (0.70 * 0.70));
-            wAcc[k] = std::max(1e-5, std::min(1.0, tMag * tJerk * tRate));
-        }
-    }
-
-    // 15-iteration Huber-IRLS on S^2 in almost-inertial frame (immune to walking/hand lateral accelerations)
-    Vec3 gHuber = gApproxInertial;
-    {
-        Vec3 gWMean(0.0, 0.0, 0.0);
-        for (size_t k = 0; k < nA; ++k) gWMean = gWMean + aInertial[k] * wAcc[k];
-        if (gWMean.normSquared() > 1e-8) gHuber = gWMean.normalized();
-
-        constexpr double kHuberDelta = 0.030;
-        for (int iter = 0; iter < 15; ++iter) {
-            Vec3 accVec(0.0, 0.0, 0.0);
-            for (size_t k = 0; k < nA; ++k) {
-                const double err = (aInertial[k] - gHuber).norm();
-                const double hW = (err <= kHuberDelta) ? 1.0 : (kHuberDelta / err);
-                accVec = accVec + aInertial[k] * (wAcc[k] * hW);
+    auto estimateGravityInertial = [&]() {
+        size_t gIdx = 0;
+        Vec3 gMeanRaw(0.0, 0.0, 0.0);
+        for (size_t k = 0; k < nA; ++k) {
+            while (gIdx + 1 < nG && std::fabs(gTs[gIdx + 1] - aTs[k]) <= std::fabs(gTs[gIdx] - aTs[k])) {
+                ++gIdx;
             }
-            if (accVec.normSquared() > 1e-8) {
-                gHuber = accVec.normalized();
+            const Vec3& a = accelCam[k];
+            const double aNorm = a.norm();
+            if (aNorm > 1e-4) {
+                const Vec3 aClamped = (aNorm > 2.8) ? (a * (2.8 / aNorm)) : a;
+                aRawI[k] = qGyro[gIdx].rotateVector(aClamped);
+                const double wApprox = (std::fabs(aNorm - 1.0) < 0.15) ? 10.0 : 0.5;
+                gMeanRaw = gMeanRaw + aRawI[k] * wApprox;
+            } else {
+                aRawI[k] = Vec3(0.0, 1.0, 0.0);
             }
         }
+        const Vec3 gApproxInertial = (gMeanRaw.normSquared() > 1e-8) ? gMeanRaw.normalized() : Vec3(0.0, 1.0, 0.0);
+
+        gIdx = 0;
+        for (size_t k = 0; k < nA; ++k) {
+            while (gIdx + 1 < nG && std::fabs(gTs[gIdx + 1] - aTs[k]) <= std::fabs(gTs[gIdx] - aTs[k])) {
+                ++gIdx;
+            }
+            const Vec3& a = accelCam[k];
+            const double aNorm = a.norm();
+            double jerk = 0.0;
+            if (k > 0) {
+                const double dtA = std::max(1e-4, aTs[k] - aTs[k - 1]);
+                jerk = (a - accelCam[k - 1]).norm() / dtA;
+            }
+            const double magDev = std::fabs(aNorm - 1.0);
+            const double wMagVal = wCorr[gIdx].norm();
+            const Vec3 gCamApprox = qGyro[gIdx].conjugate().rotateVector(gApproxInertial).normalized();
+            const double omegaYaw = std::fabs(wCorr[gIdx].dot(gCamApprox));
+            const bool cornering = (config.corneringGuardEnabled && omegaYaw > config.corneringYawThreshold && magDev > 0.018);
+            const bool restingNow = (wMagVal < config.restThresholdGyro && magDev < config.restThresholdAcc && jerk < 0.25);
+            const bool gravityAnchorNow = (!cornering && wMagVal < 0.20 && magDev < 0.04 && jerk < 1.0);
+
+            if (cornering || aNorm < 1e-4) {
+                wAcc[k] = 1e-5;
+                isRestSample[k] = 0;
+            } else if (gravityAnchorNow) {
+                wAcc[k] = 15.0;
+                isRestSample[k] = restingNow ? 1 : 0;
+            } else if (isMoto) {
+                const double tMag = std::exp(-(magDev * magDev) / (0.055 * 0.055));
+                const double tJerk = std::exp(-(jerk * jerk) / (2.2 * 2.2));
+                const double tRate = std::exp(-(wMagVal * wMagVal) / (0.70 * 0.70));
+                wAcc[k] = std::max(1e-5, std::min(1.0, tMag * tJerk * tRate));
+                isRestSample[k] = 0;
+            } else {
+                const double tMag = std::exp(-(magDev * magDev) / (0.12 * 0.12));
+                const double tJerk = std::exp(-(jerk * jerk) / (4.5 * 4.5));
+                const double tRate = std::exp(-(wMagVal * wMagVal) / (1.8 * 1.8));
+                const double minShakeW = (aNorm < 2.6) ? 0.35 : 0.05;
+                wAcc[k] = std::max(minShakeW, std::min(1.0, tMag * tJerk * tRate));
+                isRestSample[k] = 0;
+            }
+        }
+
+        // 15-iteration Huber-IRLS on un-normalized aRawI (symmetric +-2g shakes cancel cleanly)
+        Vec3 gHuber = gApproxInertial;
+        {
+            Vec3 gWMean(0.0, 0.0, 0.0);
+            for (size_t k = 0; k < nA; ++k) gWMean = gWMean + aRawI[k] * wAcc[k];
+            if (gWMean.normSquared() > 1e-8) gHuber = gWMean.normalized();
+
+            constexpr double kHuberDelta = 0.060;
+            for (int iter = 0; iter < 15; ++iter) {
+                Vec3 accVec(0.0, 0.0, 0.0);
+                for (size_t k = 0; k < nA; ++k) {
+                    const double err = (aRawI[k] - gHuber).norm();
+                    const double hW = (err <= kHuberDelta) ? 1.0 : (kHuberDelta / err);
+                    accVec = accVec + aRawI[k] * (wAcc[k] * hW);
+                }
+                if (accVec.normSquared() > 1e-8) {
+                    gHuber = accVec.normalized();
+                }
+            }
+        }
+
+        // 3. Linear (un-normalized inside loop) Zero-Phase Weighted LPF in R^3
+        const double tauG = isMoto ? 12.0 : 2.0;
+        std::vector<Vec3> gFwd(nA, gHuber);
+        for (size_t k = 1; k < nA; ++k) {
+            const double dtA = std::min(0.15, std::max(1e-4, aTs[k] - aTs[k - 1]));
+            const double alpha = std::exp(-dtA * wAcc[k] / tauG);
+            gFwd[k] = gFwd[k - 1] * alpha + aRawI[k] * (1.0 - alpha);
+        }
+        gSmooth = gFwd;
+        for (size_t k = nA - 1; k > 0; --k) {
+            const size_t idx = k - 1;
+            const double dtA = std::min(0.15, std::max(1e-4, aTs[k] - aTs[idx]));
+            const double alpha = std::exp(-dtA * wAcc[idx] / tauG);
+            gSmooth[idx] = gSmooth[idx + 1] * alpha + gFwd[idx] * (1.0 - alpha);
+        }
+        for (size_t k = 0; k < nA; ++k) {
+            gSmooth[k] = (gSmooth[k].normSquared() > 0.0225) ? gSmooth[k].normalized() : gHuber;
+        }
+    };
+
+    estimateGravityInertial();
+
+    // 2B. Offline Gravity-Coupled Gyro Bias Recovery (delta_b) from dg_I/dt = (R_gyro * delta_b) x g_I
+    const double aSpan = aTs.back() - aTs.front();
+    if (!config.biasAlreadyRefined && !isMoto && nA >= 80 && aSpan >= 2.0) {
+        const double trim = (aSpan >= 3.0) ? 0.25 : 0.0;
+        const double tStart = aTs.front() + trim;
+        const double tEnd = aTs.back() - trim;
+
+        double ATA[3][3] = {};
+        double ATy[3] = {};
+        double wSumTotal = 0.0;
+        size_t k0 = 0;
+        while (k0 < nA && aTs[k0] < tStart) ++k0;
+
+        double nextSampleT = (k0 < nA) ? aTs[k0] : tEnd;
+        size_t k1 = k0;
+        size_t gMidIdx = 0;
+        for (; k0 < nA && aTs[k0] <= tEnd - 0.30; ++k0) {
+            if (aTs[k0] < nextSampleT) continue;
+            nextSampleT = aTs[k0] + 0.15;
+
+            if (k1 < k0) k1 = k0;
+            while (k1 + 1 < nA && aTs[k1] < aTs[k0] + 0.50) {
+                ++k1;
+            }
+            if (aTs[k1] > tEnd) break;
+            const double dtPair = aTs[k1] - aTs[k0];
+            if (dtPair < 0.25 || dtPair > 1.2) continue;
+
+            const size_t kMid = (k0 + k1) / 2;
+            while (gMidIdx + 1 < nG && std::fabs(gTs[gMidIdx + 1] - aTs[kMid]) <= std::fabs(gTs[gMidIdx] - aTs[kMid])) {
+                ++gMidIdx;
+            }
+
+            const Vec3 y = (gSmooth[k1] - gSmooth[k0]) * (1.0 / dtPair);
+            double R[9];
+            qGyro[gMidIdx].toRotationMatrix(R);
+            const Vec3& gM = gSmooth[kMid];
+
+            Vec3 cols[3];
+            for (int c = 0; c < 3; ++c) {
+                const Vec3 rCol(R[c], R[3 + c], R[6 + c]);
+                cols[c] = rCol.cross(gM);
+            }
+
+            const double pairW = std::min(1.0, 0.5 * (wAcc[k0] + wAcc[k1]));
+            wSumTotal += pairW;
+            for (int r = 0; r < 3; ++r) {
+                ATy[r] += pairW * cols[r].dot(y);
+                for (int c = 0; c < 3; ++c) {
+                    ATA[r][c] += pairW * cols[r].dot(cols[c]);
+                }
+            }
+        }
+
+        if (wSumTotal > 1.0) {
+            const double reg = std::max(0.05, 0.02 * wSumTotal);
+            for (int d = 0; d < 3; ++d) {
+                ATA[d][d] += reg;
+            }
+            double M[3][4];
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) M[r][c] = ATA[r][c];
+                M[r][3] = ATy[r];
+            }
+            bool okSolve = true;
+            for (int col = 0; col < 3; ++col) {
+                int piv = col;
+                double maxV = std::fabs(M[col][col]);
+                for (int r = col + 1; r < 3; ++r) {
+                    if (std::fabs(M[r][col]) > maxV) {
+                        maxV = std::fabs(M[r][col]);
+                        piv = r;
+                    }
+                }
+                if (maxV < 1e-10) {
+                    okSolve = false;
+                    break;
+                }
+                if (piv != col) {
+                    for (int c = col; c < 4; ++c) std::swap(M[col][c], M[piv][c]);
+                }
+                const double invP = 1.0 / M[col][col];
+                for (int r = col + 1; r < 3; ++r) {
+                    const double f = M[r][col] * invP;
+                    for (int c = col; c < 4; ++c) M[r][c] -= f * M[col][c];
+                }
+            }
+            if (okSolve) {
+                double sol[3] = {};
+                for (int r = 2; r >= 0; --r) {
+                    double s = M[r][3];
+                    for (int c = r + 1; c < 3; ++c) s -= M[r][c] * sol[c];
+                    sol[r] = s / M[r][r];
+                }
+                const Vec3 deltaB(
+                    std::max(-0.08, std::min(0.08, sol[0])),
+                    std::max(-0.08, std::min(0.08, sol[1])),
+                    std::max(-0.08, std::min(0.08, sol[2]))
+                );
+                if (std::isfinite(deltaB.x) && std::isfinite(deltaB.y) && std::isfinite(deltaB.z) &&
+                    deltaB.norm() > 0.0015) {
+                    effectiveBias = effectiveBias + deltaB;
+                    integrateWithBias(effectiveBias);
+                    estimateGravityInertial();
+                }
+            }
+        }
     }
 
-    // 3. Zero-Phase Weighted LPF in almost-inertial frame (matches GyroStabilizer5s tauG = 3.0s, 12.0s in MotoMode)
-    const double tauG = (config.tauAccSec > 6.0) ? 12.0 : 3.0;
-    std::vector<Vec3> gFwd(nA, gHuber);
-    for (size_t k = 1; k < nA; ++k) {
-        const double dtA = std::min(0.15, std::max(1e-4, aTs[k] - aTs[k - 1]));
-        const double alpha = std::exp(-dtA * wAcc[k] / tauG);
-        gFwd[k] = (gFwd[k - 1] * alpha + aInertial[k] * (1.0 - alpha)).normalized();
-    }
-    std::vector<Vec3> gSmooth = gFwd;
-    for (size_t k = nA - 1; k > 0; --k) {
-        const size_t idx = k - 1;
-        const double dtA = std::min(0.15, std::max(1e-4, aTs[k] - aTs[idx]));
-        const double alpha = std::exp(-dtA * wAcc[idx] / tauG);
-        gSmooth[idx] = (gSmooth[idx + 1] * alpha + gFwd[idx] * (1.0 - alpha)).normalized();
-    }
-
-    // 4. Map smoothed inclination back to gyro timeline -> qWC = qInc(t) * qGyro(t)
+    // 4. Linearly interpolated gSmooth(tG) + Parallel-Transport qInc on S^2 (zero twist jumps)
     size_t aIdx = 0;
+    Quat qIncCur = Quat::identity();
     for (size_t i = 0; i < nG; ++i) {
         const double tG = gTs[i];
-        while (aIdx + 1 < nA && std::fabs(aTs[aIdx + 1] - tG) <= std::fabs(aTs[aIdx] - tG)) {
+        while (aIdx + 1 < nA && aTs[aIdx + 1] <= tG) {
             ++aIdx;
         }
-        const Quat qInc = Quat::fromTwoVectors(gSmooth[aIdx], worldGravityDown());
+        Vec3 gAtT = gSmooth[aIdx];
+        if (aIdx + 1 < nA && tG > aTs[aIdx]) {
+            const double spanA = aTs[aIdx + 1] - aTs[aIdx];
+            if (spanA > 1e-7) {
+                const double u = std::min(1.0, std::max(0.0, (tG - aTs[aIdx]) / spanA));
+                const Vec3 interp = gSmooth[aIdx] * (1.0 - u) + gSmooth[aIdx + 1] * u;
+                if (interp.normSquared() > 1e-8) {
+                    gAtT = interp.normalized();
+                }
+            }
+        }
+        if (i == 0) {
+            qIncCur = Quat::fromTwoVectors(gAtT, worldGravityDown());
+        } else {
+            const Vec3 gMapped = qIncCur.rotateVector(gAtT);
+            qIncCur = (Quat::fromTwoVectors(gMapped, worldGravityDown()) * qIncCur).normalized();
+        }
         out[i].timestampSec = tG;
-        out[i].qWC = (qInc * qGyro[i]).normalized();
+        out[i].qWC = (qIncCur * qGyro[i]).normalized();
         out[i].omegaCam = wCorr[i];
         out[i].gyroBiasCam = effectiveBias;
         out[i].isResting = (isRestSample[aIdx] != 0);

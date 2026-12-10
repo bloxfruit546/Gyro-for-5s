@@ -323,7 +323,7 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
         for (size_t i = 0; i < n; ++i) {
             const auto shift = getShift(i);
             const double zReq = evalSliceZoom(i, adjustedSmooth[i], shift);
-            const double effFrameCap = std::min(2.35, std::max(effMaxZoom, zTwistFloor[i] * 1.08));
+            const double effFrameCap = std::min(2.55, std::max(effMaxZoom, zTwistFloor[i] * 1.14));
             if (zReq > effFrameCap) {
                 anyPull = true;
                 double lo = 0.0, hi = 1.0;
@@ -468,8 +468,14 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
             // Strict zero-black-corner guarantee: never clamp below zMin[i]
             zFinal = std::max(zMin[i], zFinal);
         } else {
-            // TemporalFullFrame: allow at most 3.5% temporal edge recovery while NEVER clipping horizon roll zoom floor
-            const double safeTemporalFloor = std::max(baseZoom, std::max(zTwistFloor[i], zMin[i] * 0.965));
+            // TemporalFullFrame: allow at most 3.5% temporal edge recovery when angular speed < 1.2 rad/s,
+            // while NEVER clipping horizon roll zoom floor and disabling temporal edge borrow under violent shake
+            const double omegaFrame = (i > 0)
+                ? (lie::geodesicAngle(traj.poses[i - 1].qRawMid, traj.poses[i].qRawMid) / std::max(dt, 1e-4))
+                : 0.0;
+            const double safeTemporalFloor = (omegaFrame >= 1.2)
+                ? zMin[i]
+                : std::max(baseZoom, std::max(zTwistFloor[i], zMin[i] * 0.965));
             if (effMaxZoom > 1.0) {
                 zFinal = std::min(zFinal, std::max(effMaxZoom, safeTemporalFloor));
             }

@@ -203,6 +203,8 @@ void downsampleLumaBox(
     double _cachedZoomUsed;
     int _detectedQuadrantDeg;
     hc::Vec3 _cachedBiasCam;
+    hc::Vec3 _calibratedIosBias;
+    bool _hasCalibratedIosBias;
 
     bool _isStaticCalibrating;
     hc::StaticImuCalibrator _staticCalib;
@@ -275,11 +277,13 @@ void downsampleLumaBox(
         _cachedZoomUsed = 1.0;
         _detectedQuadrantDeg = _sensor.isFrontCamera ? 270 : 90;
         _cachedBiasCam = hc::Vec3(0.0, 0.0, 0.0);
+        _calibratedIosBias = hc::Vec3(0.0, 0.0, 0.0);
+        _hasCalibratedIosBias = false;
         _isStaticCalibrating = false;
 
         hc::VQFConfig vcfg;
         vcfg.isFrontCamera = _sensor.isFrontCamera;
-        vcfg.corneringGuardEnabled = true;
+        vcfg.corneringGuardEnabled = _params.motoMode ? true : false;
         vcfg.tauAccSec = _params.motoMode ? 8.0 : 3.0;
         _vqf.reset(vcfg);
         // Lazy Metal init: saves ~18 MB RAM during native AVCaptureVideoPreviewLayer live capture
@@ -360,8 +364,12 @@ void downsampleLumaBox(
     if (frontChanged) {
         hc::VQFConfig vcfg;
         vcfg.isFrontCamera = _sensor.isFrontCamera;
-        vcfg.corneringGuardEnabled = true;
+        vcfg.corneringGuardEnabled = _params.motoMode ? true : false;
         vcfg.tauAccSec = _params.motoMode ? 8.0 : 3.0;
+        if (_hasCalibratedIosBias) {
+            vcfg.initialBiasCam = hc::mapIOSImuToCameraFrame(_calibratedIosBias, _sensor.isFrontCamera);
+            _cachedBiasCam = vcfg.initialBiasCam;
+        }
         _vqf.reset(vcfg);
         _hasPrevPreview = false;
         _detectedQuadrantDeg = _sensor.isFrontCamera ? 270 : 90;
@@ -371,20 +379,46 @@ void downsampleLumaBox(
 
 - (void)updateParams:(HCStabilizeParamsObjC *)params {
     std::lock_guard<std::mutex> lock(_imuMutex);
+    const bool motoChanged = (_params.motoMode != (params.motoMode ? true : false));
     _params = toCppParams(params);
     _casStrength = params.casSharpenStrength;
     _edgeMode = params.edgeFillMode;
+    if (motoChanged) {
+        hc::VQFConfig vcfg;
+        vcfg.isFrontCamera = _sensor.isFrontCamera;
+        vcfg.corneringGuardEnabled = _params.motoMode ? true : false;
+        vcfg.tauAccSec = _params.motoMode ? 8.0 : 3.0;
+        if (_hasCalibratedIosBias) {
+            vcfg.initialBiasCam = hc::mapIOSImuToCameraFrame(_calibratedIosBias, _sensor.isFrontCamera);
+            _cachedBiasCam = vcfg.initialBiasCam;
+        }
+        _vqf.reset(vcfg);
+        _hasPrevPreview = false;
+    }
 }
 
 - (void)resetEstimator {
     std::lock_guard<std::mutex> lock(_imuMutex);
     hc::VQFConfig vcfg;
     vcfg.isFrontCamera = _sensor.isFrontCamera;
-    vcfg.corneringGuardEnabled = true;
+    vcfg.corneringGuardEnabled = _params.motoMode ? true : false;
     vcfg.tauAccSec = _params.motoMode ? 8.0 : 3.0;
+    if (_hasCalibratedIosBias) {
+        vcfg.initialBiasCam = hc::mapIOSImuToCameraFrame(_calibratedIosBias, _sensor.isFrontCamera);
+        _cachedBiasCam = vcfg.initialBiasCam;
+    }
     _vqf.reset(vcfg);
     _hasPrevPreview = false;
     _prevRecZoom = 1.0;
+}
+
+- (void)setCalibratedIosBiasX:(double)bx y:(double)by z:(double)bz {
+    std::lock_guard<std::mutex> lock(_imuMutex);
+    _calibratedIosBias = hc::Vec3(bx, by, bz);
+    _hasCalibratedIosBias = true;
+    const hc::Vec3 biasCam = hc::mapIOSImuToCameraFrame(_calibratedIosBias, _sensor.isFrontCamera);
+    _vqf.setStaticBiasCam(biasCam);
+    _cachedBiasCam = biasCam;
 }
 
 - (void)pushGyroTimestamp:(double)timestampSec gx:(double)gx gy:(double)gy gz:(double)gz {
@@ -842,9 +876,10 @@ void downsampleLumaBox(
     const uint8_t *base = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(srcPB, 0));
 
     if (base && srcW >= 320 && srcH >= 240) {
-        // Keep <= 140 evenly spaced frames for OpticalAutoSync
-        const size_t strideSync = std::max<size_t>(1, _fRecs.size() / 120);
-        if ((frameIndex % strideSync == 0 || frameIndex < 90) && _syncFrames.size() < 140) {
+        // Keep <= 160 consecutive frame pairs across the whole clip for OpticalAutoSync
+        const size_t totalEst = std::max<size_t>(_fRecs.size(), 1);
+        const size_t pairStride = std::max<size_t>(2, totalEst / 65);
+        if ((frameIndex < 60 || (frameIndex % pairStride) <= 1) && _syncFrames.size() < 160) {
             const int dstW = std::max(160, static_cast<int>(srcW / 8));
             const int dstH = std::max(90, static_cast<int>(srcH / 8));
             SyncBufferedFrame item;
@@ -948,6 +983,9 @@ void downsampleLumaBox(
             _solvedOffsetMs = syncRes.bestOffsetMs;
             _solvedFocalScale = syncRes.focalScale;
             for (int i = 0; i < 9; ++i) axisM[i] = syncRes.axisMatrix[i];
+            if (_hasRefinerActive) {
+                _refiner.setInitialSync(syncRes);
+            }
         }
     }
     _syncFrames.clear();
@@ -956,6 +994,9 @@ void downsampleLumaBox(
     double gyroScale[3] = {1.0, 1.0, 1.0};
     double clockOffsetA_ms = _solvedOffsetMs;
     double clockDriftB_msPerSec = 0.0;
+    double clockRefSec = 0.0;
+    bool useRefBias = false;
+    hc::Vec3 refBiasCam(0.0, 0.0, 0.0);
     hc::RefinedCalibration refCal;
     bool loadedCache = false;
     if (_calibCachePath && params.enableClosedLoopRefiner) {
@@ -976,6 +1017,9 @@ void downsampleLumaBox(
         _solvedRefinerConfidence = refCal.confidence;
         clockOffsetA_ms = refCal.autoOffsetA_ms;
         clockDriftB_msPerSec = refCal.driftB_msPerSec;
+        clockRefSec = refCal.referenceStartSec;
+        useRefBias = true;
+        refBiasCam = hc::Vec3(refCal.bias[0], refCal.bias[1], refCal.bias[2]);
         _solvedOffsetMs = clockOffsetA_ms;
         _solvedDriftMsPerSec = clockDriftB_msPerSec;
         _solvedFocalScale = refCal.focalScale;
@@ -989,7 +1033,7 @@ void downsampleLumaBox(
         _sensor.fy = _hdr.fy * _solvedFocalScale;
     }
 
-    // 3. Transform raw IMU into synced camera frame & run Zero-Phase 6D VQF + Gated Mahony
+    // 3. Transform raw IMU into synced camera frame & run Zero-Phase 6D VQF
     std::vector<double> gTs(_gRecs.size()), aTs(_aRecs.size());
     std::vector<hc::Vec3> gCam(_gRecs.size()), aCam(_aRecs.size());
     for (size_t i = 0; i < _gRecs.size(); ++i) {
@@ -1007,7 +1051,7 @@ void downsampleLumaBox(
 
     hc::VQFConfig vcfg;
     vcfg.isFrontCamera = _sensor.isFrontCamera;
-    vcfg.corneringGuardEnabled = true;
+    vcfg.corneringGuardEnabled = _params.motoMode ? true : false;
     vcfg.tauAccSec = _params.motoMode ? 8.0 : 3.0;
     vcfg.mahonyKp = _params.motoMode ? 0.25 : 0.35;
     vcfg.enableGatedMahony = true;
@@ -1019,18 +1063,27 @@ void downsampleLumaBox(
         defM[1] * _hdr.biasX + defM[4] * _hdr.biasY + defM[7] * _hdr.biasZ,
         defM[2] * _hdr.biasX + defM[5] * _hdr.biasY + defM[8] * _hdr.biasZ
     );
-    vcfg.initialBiasCam = hc::applyAxisMatrix(axisM, iosBias);
+    if (useRefBias) {
+        vcfg.initialBiasCam = refBiasCam;
+        vcfg.biasAlreadyRefined = true;
+    } else {
+        vcfg.initialBiasCam = hc::applyAxisMatrix(axisM, iosBias);
+        vcfg.biasAlreadyRefined = false;
+    }
     for (int i = 0; i < 3; ++i) vcfg.scaleCam[i] = gyroScale[i];
     // IMPORTANT: Apply clockOffsetA_ms + manualTimeOffsetDeltaMs ONCE here (zero cancellation!)
     vcfg.clockOffsetA_sec = (clockOffsetA_ms + params.manualTimeOffsetDeltaMs) * 0.001;
     vcfg.clockDriftB_secPerSec = clockDriftB_msPerSec * 0.001;
+    vcfg.clockRefSec = clockRefSec;
+    vcfg.hasClockRefSec = (clockRefSec > 0.0);
 
     _imuStates = hc::VQFEstimator::solveOfflineBatch(gTs, gCam, aTs, aCam, vcfg);
 
     // 4. Solve L1 Optimal Camera Path (ConstrainedPathOptimizer)
+    // Keep frameTs anchored to _hdr.readoutTimeSec (matching CalibrationRefiner)
     std::vector<double> frameTs(_fRecs.size());
     for (size_t i = 0; i < _fRecs.size(); ++i) {
-        frameTs[i] = _fRecs[i].ptsSec + 0.5 * _fRecs[i].exposureSec + 0.5 * _sensor.readoutTimeSec;
+        frameTs[i] = _fRecs[i].ptsSec + 0.5 * _fRecs[i].exposureSec + 0.5 * _hdr.readoutTimeSec;
     }
     hc::TrajectorySolveConfig trajCfg = _params;
     trajCfg.timeOffsetMs = 0.0; // Already applied in VQFEstimator clockOffsetA_sec
@@ -1168,12 +1221,21 @@ void downsampleLumaBox(
         : 1.0;
 
     float gains[3] = {1.0f, 1.0f, 1.0f};
-    const int histCount = (_edgeMode == 1) ? static_cast<int>(std::min<size_t>(3, _histRing.size())) : 0;
-    std::vector<CVMetalTextureRef> histYRefs(histCount, nullptr);
-    std::vector<CVMetalTextureRef> histUVRefs(histCount, nullptr);
+    double curOmega = 0.0;
+    if (safeIdx > 0 && safeIdx < _traj.poses.size()) {
+        const double dtF = std::max(1e-4, _traj.poses[safeIdx].timestampMidSec - _traj.poses[safeIdx - 1].timestampMidSec);
+        curOmega = hc::lie::geodesicAngle(_traj.poses[safeIdx - 1].qRawMid, _traj.poses[safeIdx].qRawMid) / dtF;
+    }
+    const int histCandidateCount = (_edgeMode == 1 && curOmega < 1.2) ? static_cast<int>(std::min<size_t>(3, _histRing.size())) : 0;
+    int activeHistCount = 0;
+    std::vector<CVMetalTextureRef> histYRefs(3, nullptr);
+    std::vector<CVMetalTextureRef> histUVRefs(3, nullptr);
 
-    for (int h = 0; h < histCount; ++h) {
+    for (int h = 0; h < histCandidateCount; ++h) {
         const auto &he = _histRing[_histRing.size() - 1 - static_cast<size_t>(h)];
+        if (hc::lie::geodesicAngle(_traj.poses[he.poseIndex].qRawMid, _traj.poses[safeIdx].qRawMid) > 0.105) {
+            continue; // Skip history frame > 6.0 deg away to prevent un-deskewed ghosting
+        }
         const hc::Quat qCorrHist = (_traj.poses[he.poseIndex].qRawMid.conjugate() * _warpResult.adjustedSmoothQuats[safeIdx]).normalized();
         float hMat[9];
         hc::FrameWarpCalculator::computeInverseHomography(
@@ -1181,13 +1243,14 @@ void downsampleLumaBox(
             static_cast<double>(lut.zoomUsed), hMat, 0.0, 0.0,
             static_cast<double>(outW), static_cast<double>(outH)
         );
-        uni.histH[h].hRow0 = simd_make_float4(hMat[0], hMat[1], hMat[2], 0.0f);
-        uni.histH[h].hRow1 = simd_make_float4(hMat[3], hMat[4], hMat[5], 0.0f);
-        uni.histH[h].hRow2 = simd_make_float4(hMat[6], hMat[7], hMat[8], 0.0f);
-        gains[h] = static_cast<float>(std::min(1.5, std::max(0.65, curEv / std::max(1e-5, he.evGain))));
+        uni.histH[activeHistCount].hRow0 = simd_make_float4(hMat[0], hMat[1], hMat[2], 0.0f);
+        uni.histH[activeHistCount].hRow1 = simd_make_float4(hMat[3], hMat[4], hMat[5], 0.0f);
+        uni.histH[activeHistCount].hRow2 = simd_make_float4(hMat[6], hMat[7], hMat[8], 0.0f);
+        gains[activeHistCount] = static_cast<float>(std::min(1.5, std::max(0.65, curEv / std::max(1e-5, he.evGain))));
 
-        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache, he.pb, nullptr, MTLPixelFormatR8Unorm, inW, inH, 0, &histYRefs[h]);
-        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache, he.pb, nullptr, MTLPixelFormatRG8Unorm, inCW, inCH, 1, &histUVRefs[h]);
+        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache, he.pb, nullptr, MTLPixelFormatR8Unorm, inW, inH, 0, &histYRefs[activeHistCount]);
+        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache, he.pb, nullptr, MTLPixelFormatRG8Unorm, inCW, inCH, 1, &histUVRefs[activeHistCount]);
+        ++activeHistCount;
     }
 
     float chromaOffX = 0.5f, chromaOffY = 1.0f;
@@ -1197,7 +1260,7 @@ void downsampleLumaBox(
         : lut.zoomUsed;
 
     uni.histGains = simd_make_float4(gains[0], gains[1], gains[2], (inW < inH) ? 1.0f : 0.0f);
-    uni.polishParams = simd_make_float4((float)_edgeMode, _casStrength, sub1HzZ, (float)histCount);
+    uni.polishParams = simd_make_float4((float)_edgeMode, _casStrength, sub1HzZ, (float)activeHistCount);
     uni.sizeParams = simd_make_float4((float)outW, (float)outH, (float)inCW, (float)inCH);
     uni.lumaAndChroma = simd_make_float4((float)inW, (float)inH, chromaOffX, chromaOffY);
     uni.intrinsics = simd_make_float4((float)_sensor.fx, (float)_sensor.fy, (float)_sensor.cx, (float)_sensor.cy);
@@ -1216,7 +1279,7 @@ void downsampleLumaBox(
     [encY setRenderPipelineState:_lumaPipeline];
     [encY setFragmentTexture:fallbackY atIndex:0];
     for (int h = 0; h < 3; ++h) {
-        id<MTLTexture> ht = (h < histCount && histYRefs[h]) ? CVMetalTextureGetTexture(histYRefs[h]) : fallbackY;
+        id<MTLTexture> ht = (h < activeHistCount && histYRefs[h]) ? CVMetalTextureGetTexture(histYRefs[h]) : fallbackY;
         [encY setFragmentTexture:ht atIndex:(1 + h)];
     }
     [encY setFragmentBytes:&uni length:sizeof(uni) atIndex:0];
@@ -1231,7 +1294,7 @@ void downsampleLumaBox(
     [encUV setRenderPipelineState:_chromaPipeline];
     [encUV setFragmentTexture:fallbackUV atIndex:0];
     for (int h = 0; h < 3; ++h) {
-        id<MTLTexture> ht = (h < histCount && histUVRefs[h]) ? CVMetalTextureGetTexture(histUVRefs[h]) : fallbackUV;
+        id<MTLTexture> ht = (h < activeHistCount && histUVRefs[h]) ? CVMetalTextureGetTexture(histUVRefs[h]) : fallbackUV;
         [encUV setFragmentTexture:ht atIndex:(1 + h)];
     }
     [encUV setFragmentBytes:&uni length:sizeof(uni) atIndex:0];
@@ -1242,7 +1305,7 @@ void downsampleLumaBox(
     [cmd waitUntilCompleted];
 
     CFRelease(inY); CFRelease(inUV); CFRelease(outY); CFRelease(outUV);
-    for (int h = 0; h < histCount; ++h) {
+    for (int h = 0; h < activeHistCount; ++h) {
         if (histYRefs[h]) CFRelease(histYRefs[h]);
         if (histUVRefs[h]) CFRelease(histUVRefs[h]);
     }

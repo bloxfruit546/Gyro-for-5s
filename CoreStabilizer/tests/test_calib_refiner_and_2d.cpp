@@ -174,6 +174,35 @@ int main() {
         std::remove(sidecarPath.c_str());
     }
 
+    // 5. TranslationalStabilizer2D suppresses shifts during violent 3.0 rad/s rotational shake
+    {
+        const int nFrames = 30;
+        const int w = 320, h = 180;
+        const auto prof = hc::SensorFormatProfile::iPhone5s1080p30();
+        hc::FullClipTrajectoryResult traj;
+        traj.valid = true;
+        traj.poses.resize(nFrames);
+        hc::Quat q = hc::Quat::identity();
+        for (int i = 0; i < nFrames; ++i) {
+            traj.poses[i].timestampMidSec = 10.0 + i / 30.0;
+            if (i > 0) {
+                q = hc::lie::integrateStep(q, hc::Vec3(0.0, 0.0, 3.0), 1.0 / 30.0);
+            }
+            traj.poses[i].qRawMid = q;
+            traj.poses[i].qSmooth = hc::Quat::identity();
+        }
+
+        hc::TranslationalStabilizer2D stab2d;
+        stab2d.reset(prof, traj, 0.85);
+        std::vector<uint8_t> luma;
+        for (int i = 0; i < nFrames; ++i) {
+            generateTexturedFrame(w, h, i * 1.5, i * 1.0, luma);
+            stab2d.feedLumaFrame(static_cast<size_t>(i), luma.data(), w, h, w);
+        }
+        const auto r2d = stab2d.finalize(30.0);
+        assert(r2d.maxShiftPx < 0.1);
+    }
+
     std::printf("[PASS] test_calib_refiner_and_2d (CalibrationRefiner, 2D Footstep Polish, VirtualGyroEngine)\n");
     return 0;
 }

@@ -74,6 +74,7 @@ typedef NS_ENUM(NSInteger, HCHorizonLockModeObjC) {
 - (void)updateSensorConfig:(HCSensorConfigObjC *)sensorConfig;
 - (void)updateParams:(HCStabilizeParamsObjC *)params;
 - (void)resetEstimator;
+- (void)setCalibratedIosBiasX:(double)bx y:(double)by z:(double)bz;
 
 - (void)pushGyroTimestamp:(double)timestampSec gx:(double)gx gy:(double)gy gz:(double)gz;
 - (void)pushAccelTimestamp:(double)timestampSec ax:(double)ax ay:(double)ay az:(double)az;

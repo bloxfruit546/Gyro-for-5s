@@ -558,7 +558,7 @@ ConstrainedPathResult ConstrainedPathOptimizer::solve(
             (baseHalfW * sinR + baseHalfH * cosR) / std::max(1.0, maxV)
         );
         const double effZ = hasTightZoomLimit
-            ? std::min(2.35, std::max(targetZ, applyHorizon ? (zRollNeeded * 1.12) : targetZ))
+            ? std::min(2.55, std::max(targetZ, applyHorizon ? (zRollNeeded * 1.16) : targetZ))
             : targetZ;
         const double halfW = baseHalfW / effZ;
         const double halfH = baseHalfH / effZ;
@@ -703,7 +703,7 @@ ConstrainedPathResult ConstrainedPathOptimizer::solve(
                 : 1.0;
 
             const double zReq = evalMaxSliceZoomForQuat(i, smoothQuats[i]);
-            const double effCap = std::min(2.35, std::max(checkZoomTarget, applyHorizon ? (zTwistOnly * 1.08) : checkZoomTarget));
+            const double effCap = std::min(2.55, std::max(checkZoomTarget, applyHorizon ? (zTwistOnly * 1.14) : checkZoomTarget));
             if (zReq > effCap) {
                 anyViolation = true;
                 const double availExcess = std::max(1e-4, effCap - 1.0);

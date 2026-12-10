@@ -20,6 +20,9 @@ struct VQFConfig {
     double scaleCam[3] = {1.0, 1.0, 1.0};
     double clockOffsetA_sec = 0.0;
     double clockDriftB_secPerSec = 0.0;
+    double clockRefSec = 0.0;
+    bool hasClockRefSec = false;
+    bool biasAlreadyRefined = false;
     double mahonyKp = 0.35;
     bool enableGatedMahony = true;
 };

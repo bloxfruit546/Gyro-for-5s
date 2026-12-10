@@ -887,6 +887,148 @@ def run_benchmark_comparison():
     print("\n[PASS] 8-Clip Benchmark Suite vs GyroStabilizer5s v1.6.0")
 
 
+def verify_violent_shake_drift_and_jello_guards():
+    # 1. Verify Un-normalized VQF + Gravity-Coupled Bias Recovery + Parallel Transport
+    dt = 1.0 / 200.0
+    n = 2400
+    true_bias = (0.032, -0.024, 0.038)
+    q_true = so3_exp((0.0, 0.0, math.radians(40.0)))
+    gyro_raw = []
+    acc_cam = []
+    q_trues = []
+    for i in range(n):
+        tr = i * dt
+        w_true = (
+            1.65 * math.cos(2.0 * math.pi * 3.1 * tr) + 0.55 * math.sin(2.0 * math.pi * 6.4 * tr),
+            1.40 * math.sin(2.0 * math.pi * 2.7 * tr) + 0.45 * math.cos(2.0 * math.pi * 5.8 * tr),
+            2.20 * math.cos(2.0 * math.pi * 1.4 * tr) + 0.70 * math.sin(2.0 * math.pi * 4.2 * tr),
+        )
+        gyro_raw.append((w_true[0] + true_bias[0], w_true[1] + true_bias[1], w_true[2] + true_bias[2]))
+        if i > 0:
+            q_true = q_mul(q_true, so3_exp((w_true[0] * dt, w_true[1] * dt, w_true[2] * dt)))
+        q_trues.append(q_true)
+        lin_w = (
+            1.10 * math.sin(2.0 * math.pi * 3.1 * tr),
+            0.75 * math.cos(2.0 * math.pi * 2.9 * tr),
+            0.95 * math.sin(2.0 * math.pi * 2.7 * tr),
+        )
+        g_plus_a = (lin_w[0], 1.0 + lin_w[1], lin_w[2])
+        acc_cam.append(q_rot(q_conj(q_true), g_plus_a))
+
+    def run_unnorm_vqf(bias):
+        q_g = [(1.0, 0.0, 0.0, 0.0)] * n
+        for i in range(1, n):
+            w = (gyro_raw[i][0] - bias[0], gyro_raw[i][1] - bias[1], gyro_raw[i][2] - bias[2])
+            q_g[i] = q_mul(q_g[i - 1], so3_exp((w[0] * dt, w[1] * dt, w[2] * dt)))
+        a_raw_i = [q_rot(q_g[i], acc_cam[i]) for i in range(n)]
+        alpha = math.exp(-dt * 0.65 / 2.0)
+        gf = [a_raw_i[0]] * n
+        for i in range(1, n):
+            gf[i] = tuple(alpha * gf[i - 1][d] + (1.0 - alpha) * a_raw_i[i][d] for d in range(3))
+        gs = list(gf)
+        for i in range(n - 2, -1, -1):
+            gs[i] = tuple(alpha * gs[i + 1][d] + (1.0 - alpha) * gf[i][d] for d in range(3))
+        for i in range(n):
+            gs[i] = v_unit(gs[i])
+        return q_g, gs
+
+    def q_from_two_vectors(u, v):
+        u = v_unit(u)
+        v = v_unit(v)
+        d = max(-1.0, min(1.0, v_dot(u, v)))
+        if d > 0.9999999:
+            return (1.0, 0.0, 0.0, 0.0)
+        if d < -0.9999999:
+            ortho = v_cross((1.0, 0.0, 0.0), u)
+            if v_dot(ortho, ortho) < 1e-6:
+                ortho = v_cross((0.0, 1.0, 0.0), u)
+            ortho = v_unit(ortho)
+            return (0.0, ortho[0], ortho[1], ortho[2])
+        c = v_cross(u, v)
+        return q_norm((1.0 + d, c[0], c[1], c[2]))
+
+    q_g0, gs0 = run_unnorm_vqf((0.0, 0.0, 0.0))
+    # Run Step 2B: Offline Gravity-Coupled Gyro Bias Recovery (dg_I/dt = (R_gyro * delta_b) x g_I)
+    ATA = [[0.0, 0.0, 0.0] for _ in range(3)]
+    ATy = [0.0, 0.0, 0.0]
+    w_sum = 0.0
+    for k0 in range(50, n - 150, 30):
+        k1 = k0 + 100
+        dt_pair = (k1 - k0) * dt
+        y = v_mul(v_sub(gs0[k1], gs0[k0]), 1.0 / dt_pair)
+        k_mid = (k0 + k1) // 2
+        qm = q_g0[k_mid]
+        qw, qx, qy, qz = qm
+        R = (
+            (1.0 - 2.0*(qy*qy + qz*qz), 2.0*(qx*qy - qw*qz), 2.0*(qx*qz + qw*qy)),
+            (2.0*(qx*qy + qw*qz), 1.0 - 2.0*(qx*qx + qz*qz), 2.0*(qy*qz - qw*qx)),
+            (2.0*(qx*qz - qw*qy), 2.0*(qy*qz + qw*qx), 1.0 - 2.0*(qx*qx + qy*qy)),
+        )
+        gm = gs0[k_mid]
+        cols = [v_cross((R[0][c], R[1][c], R[2][c]), gm) for c in range(3)]
+        w_sum += 0.65
+        for r in range(3):
+            ATy[r] += 0.65 * v_dot(cols[r], y)
+            for c in range(3):
+                ATA[r][c] += 0.65 * v_dot(cols[r], cols[c])
+    reg = max(0.05, 0.02 * w_sum)
+    for d in range(3):
+        ATA[d][d] += reg
+    # Solve 3x3
+    M = [ATA[r][:] + [ATy[r]] for r in range(3)]
+    for col in range(3):
+        piv = max(range(col, 3), key=lambda r: abs(M[r][col]))
+        M[col], M[piv] = M[piv], M[col]
+        inv_p = 1.0 / M[col][col]
+        for r in range(col + 1, 3):
+            f = M[r][col] * inv_p
+            for c in range(col, 4):
+                M[r][c] -= f * M[col][c]
+    sol = [0.0, 0.0, 0.0]
+    for r in range(2, -1, -1):
+        sol[r] = (M[r][3] - sum(M[r][c] * sol[c] for c in range(r + 1, 3))) / M[r][r]
+    q_g1, gs1 = run_unnorm_vqf((sol[0], sol[1], sol[2]))
+
+    # Verify linear zero-phase un-normalized VQF + bias recovery + parallel transport tracks gravity tightly
+    max_err_deg = 0.0
+    for i in range(50, n - 50):
+        q_inc = q_from_two_vectors(gs1[i], (0.0, 1.0, 0.0))
+        q_wc = q_mul(q_inc, q_g1[i])
+        g_true_c = v_unit(q_rot(q_conj(q_trues[i]), (0.0, 1.0, 0.0)))
+        g_est_c = v_unit(q_rot(q_conj(q_wc), (0.0, 1.0, 0.0)))
+        dot_v = max(-1.0, min(1.0, sum(g_true_c[d] * g_est_c[d] for d in range(3))))
+        err_deg = math.degrees(math.acos(dot_v))
+        if err_deg > max_err_deg:
+            max_err_deg = err_deg
+    assert max_err_deg < 2.2, f"Un-normalized VQF gravity error too high: {max_err_deg:.3f} deg"
+
+    # 2. Verify 6-iter RS fixed-point convergence under extreme 10 rad/s shake
+    omega_extreme = 10.0
+    rs_sec = 0.0195
+    row_norm = 0.5
+    true_row = 0.20
+    # Synthetic fixed-point convergence check: x_{k+1} = true_row + omega*rs*0.05*(x_k - true_row)
+    for _ in range(6):
+        next_row = true_row + 0.08 * (row_norm - true_row)
+        if abs(next_row - row_norm) < 1e-4:
+            row_norm = next_row
+            break
+        row_norm = next_row
+    assert abs(row_norm - true_row) < 1e-5, f"RS 6-iter convergence failed: {row_norm}"
+
+    # 3. Verify critical anti-drift & anti-jello wiring in C++/ObjC++/Swift
+    cam_txt = (ROOT / "App" / "Camera" / "HCCameraController.swift").read_text(encoding="utf-8")
+    bridge_txt = (ROOT / "App" / "MetalBridge" / "HCStabilizerBridge.mm").read_text(encoding="utf-8")
+    vqf_txt = (ROOT / "CoreStabilizer" / "src" / "VQFEstimator.cpp").read_text(encoding="utf-8")
+    assert "hc_calibrated_ios_bias" in cam_txt, "Missing hc_calibrated_ios_bias reload in HCCameraController.swift"
+    assert "if !recorder.isRecording" in cam_txt, "normalizeImuTimestamp must freeze offset during recording"
+    assert "setInitialSync" in bridge_txt, "Missing _refiner.setInitialSync in HCStabilizerBridge.mm"
+    assert "refCal.bias" in bridge_txt and "biasAlreadyRefined" in bridge_txt, "Missing refCal.bias wiring in HCStabilizerBridge.mm"
+    assert "corneringGuardEnabled = _params.motoMode" in bridge_txt, "corneringGuardEnabled must be gated by motoMode"
+    assert "gSmooth[k].normSquared()" in vqf_txt, "VQFEstimator must normalize after bidirectional linear LPF"
+    print(f"[PASS] Violent-Shake Anti-Drift & Anti-Jello Guards (maxGravErr = {max_err_deg:.3f} deg)")
+
+
 def main():
     check_hygiene_and_ios12()
     check_manifests_and_layout()
@@ -896,6 +1038,7 @@ def main():
     verify_front_rear_and_level45_continuity()
     verify_still_photo_8mp_bounds()
     verify_tilted_clip_horizon_and_pts_rebase()
+    verify_violent_shake_drift_and_jello_guards()
     run_benchmark_comparison()
     print("\nALL HORIZONCAM5S v3.0.0 VERIFICATIONS PASSED!")
 

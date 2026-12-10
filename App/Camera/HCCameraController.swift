@@ -116,9 +116,17 @@ final class HCCameraController: NSObject {
         self.stabilizerBridge = HCLiveStabilizerSessionBridge(sensorConfig: sc, params: sp)
         self.recorder = HCLookaheadRecorder(bridge: self.stabilizerBridge)
         super.init()
+        reloadSavedImuCalibration()
+    }
+
+    func reloadSavedImuCalibration() {
+        if let b = UserDefaults.standard.array(forKey: "hc_calibrated_ios_bias") as? [Double], b.count == 3 {
+            stabilizerBridge.setCalibratedIosBiasX(b[0], y: b[1], z: b[2])
+        }
     }
 
     func start() {
+        reloadSavedImuCalibration()
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
             self.configureSessionIfNeeded()
@@ -710,16 +718,17 @@ final class HCCameraController: NSObject {
         sc.k2 = isUsingFrontCamera ? -0.018 : -0.022
         sc.userZoomFactor = hwZoom
 
-        let fov = Double(chosenFormat?.videoFieldOfView ?? 0.0)
-        if fov > 20.0 && fov < 120.0 {
-            let halfRad = 0.5 * fov * Double.pi / 180.0
-            let f = 0.5 * Double(chosenW) / tan(halfRad)
+        if usedOpenGate {
+            let f = Double(chosenW) * (2722.5 / 3264.0)
             baseSensorFx = f
             baseSensorFy = f
-        } else if sc.outWidth == 1280 {
-            let f = isUsingFrontCamera ? 1150.0 : 1210.0
+        } else if isUsingFrontCamera {
+            let f = 1150.0 * (Double(chosenW) / 1280.0)
             baseSensorFx = f
             baseSensorFy = f
+        } else if chosenW <= 1280 {
+            baseSensorFx = 1210.0
+            baseSensorFy = 1210.0
         } else {
             baseSensorFx = 1815.0
             baseSensorFy = 1815.0
@@ -751,12 +760,12 @@ final class HCCameraController: NSObject {
             targetDenom = capDenom
         } else if currentShutterCap == .auto && currentMode.isVideoLike {
             let iso = dev.iso
-            if iso < 120 {
+            if iso < 180 {
                 targetDenom = (currentMode == .action) ? 320 : 180
-            } else if iso < 450 {
-                targetDenom = 120
-            } else if iso < 880 {
-                targetDenom = 60
+            } else if iso < 500 {
+                targetDenom = (currentMode == .action) ? 180 : 120
+            } else if iso < 900 {
+                targetDenom = (currentMode == .action) ? 100 : 60
             } else {
                 targetDenom = 0 // Night/low-light: allow full 1/30s light gathering
             }
@@ -828,12 +837,15 @@ final class HCCameraController: NSObject {
             return rawImuTs
         }
         clockSyncLock.lock()
-        let sampleOffset = delta - 0.003
-        if !hasMeasuredClockDelta || abs(sampleOffset - hostMinusImuOffsetSec) > 0.05 {
-            hostMinusImuOffsetSec = sampleOffset
-            hasMeasuredClockDelta = true
-        } else {
-            hostMinusImuOffsetSec = 0.85 * hostMinusImuOffsetSec + 0.15 * sampleOffset
+        if !recorder.isRecording {
+            if !hasMeasuredClockDelta || abs(delta - hostMinusImuOffsetSec) > 0.50 {
+                hostMinusImuOffsetSec = delta
+                hasMeasuredClockDelta = true
+            } else if delta < hostMinusImuOffsetSec {
+                hostMinusImuOffsetSec = delta
+            } else {
+                hostMinusImuOffsetSec = 0.995 * hostMinusImuOffsetSec + 0.005 * delta
+            }
         }
         let off = hostMinusImuOffsetSec
         clockSyncLock.unlock()

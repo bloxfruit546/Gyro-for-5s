@@ -277,7 +277,7 @@ inline float3 hc_solveRSAndDistort(float dstX, float dstY, constant HCFrameSlice
     float sx = dstX;
     float sy = dstY;
 
-    for (int iter = 0; iter < 4; ++iter) {
+    for (int iter = 0; iter < 6; ++iter) {
         const float fIdx = clamp(rowNorm * 63.0f, 0.0f, 63.0f);
         const int i0 = min(int(floor(fIdx)), 62);
         const float t = fIdx - float(i0);
@@ -293,9 +293,14 @@ inline float3 hc_solveRSAndDistort(float dstX, float dstY, constant HCFrameSlice
         const float invW = 1.0f / w;
         sx = dot(r0, dstP) * invW;
         sy = dot(r1, dstP) * invW;
-        rowNorm = scanAlongX
+        const float nextRowNorm = scanAlongX
             ? clamp((sx - 0.5f) / inWMinus1, 0.0f, 1.0f)
             : clamp((sy - 0.5f) / inHMinus1, 0.0f, 1.0f);
+        if (iter >= 2 && fabs(nextRowNorm - rowNorm) < 1e-4f) {
+            rowNorm = nextRowNorm;
+            break;
+        }
+        rowNorm = nextRowNorm;
     }
 
     return hc_applyBrownConrady(sx, sy, u);

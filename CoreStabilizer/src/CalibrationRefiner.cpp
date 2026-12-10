@@ -265,6 +265,7 @@ std::string RefinedCalibration::toJson() const {
     std::snprintf(
         buf, sizeof(buf),
         "{\n"
+        "  \"schemaVersion\": 2,\n"
         "  \"valid\": %s,\n"
         "  \"usedPriorFallback\": %s,\n"
         "  \"axisPresetIndex\": %d,\n"
@@ -302,6 +303,8 @@ std::string RefinedCalibration::toJson() const {
 
 bool RefinedCalibration::fromJson(const std::string& jsonText, RefinedCalibration& outCal) {
     RefinedCalibration c;
+    double schemaVer = 0.0;
+    if (!extractJsonNumber(jsonText, "schemaVersion", schemaVer) || schemaVer < 2.0) return false;
     if (!extractJsonBool(jsonText, "valid", c.valid) || !c.valid) return false;
     extractJsonBool(jsonText, "usedPriorFallback", c.usedPriorFallback);
     double preset = 0.0;
@@ -398,6 +401,13 @@ void CalibrationRefiner::reset(
     prevCenterSec_ = 0.0;
     visPairs_.clear();
     pointFrames_.clear();
+}
+
+void CalibrationRefiner::setInitialSync(const OpticalAutoSyncResult& initialSync) {
+    hasInitialSync_ = initialSync.valid;
+    if (hasInitialSync_) {
+        initialSync_ = initialSync;
+    }
 }
 
 bool CalibrationRefiner::pushDownsampledLumaFrame(
@@ -526,9 +536,17 @@ RefinedCalibration CalibrationRefiner::finalize() {
         std::copy(std::begin(initialSync_.axisMatrix), std::end(initialSync_.axisMatrix), std::begin(out.axisMatrix));
     }
 
-    out.bias[0] = out.axisMatrix[0] * header_.biasX + out.axisMatrix[1] * header_.biasY + out.axisMatrix[2] * header_.biasZ;
-    out.bias[1] = out.axisMatrix[3] * header_.biasX + out.axisMatrix[4] * header_.biasY + out.axisMatrix[5] * header_.biasZ;
-    out.bias[2] = out.axisMatrix[6] * header_.biasX + out.axisMatrix[7] * header_.biasY + out.axisMatrix[8] * header_.biasZ;
+    double defM[9];
+    getDefaultAxisMatrix(isFront, defM);
+    const Vec3 iosBias(
+        defM[0] * header_.biasX + defM[3] * header_.biasY + defM[6] * header_.biasZ,
+        defM[1] * header_.biasX + defM[4] * header_.biasY + defM[7] * header_.biasZ,
+        defM[2] * header_.biasX + defM[5] * header_.biasY + defM[8] * header_.biasZ
+    );
+    const Vec3 mappedInitBias = applyAxisMatrix(out.axisMatrix, iosBias);
+    out.bias[0] = mappedInitBias.x;
+    out.bias[1] = mappedInitBias.y;
+    out.bias[2] = mappedInitBias.z;
     out.scale[0] = prior_.scale[0];
     out.scale[1] = prior_.scale[1];
     out.scale[2] = prior_.scale[2];
@@ -604,9 +622,10 @@ RefinedCalibration CalibrationRefiner::finalize() {
                   std::end(presets[static_cast<size_t>(bestP)].m),
                   std::begin(out.axisMatrix));
         out.autoOffsetA_ms = bestOff;
-        out.bias[0] = out.axisMatrix[0] * header_.biasX + out.axisMatrix[1] * header_.biasY + out.axisMatrix[2] * header_.biasZ;
-        out.bias[1] = out.axisMatrix[3] * header_.biasX + out.axisMatrix[4] * header_.biasY + out.axisMatrix[5] * header_.biasZ;
-        out.bias[2] = out.axisMatrix[6] * header_.biasX + out.axisMatrix[7] * header_.biasY + out.axisMatrix[8] * header_.biasZ;
+        const Vec3 mappedBestBias = applyAxisMatrix(out.axisMatrix, iosBias);
+        out.bias[0] = mappedBestBias.x;
+        out.bias[1] = mappedBestBias.y;
+        out.bias[2] = mappedBestBias.z;
     }
 
     const double* M = out.axisMatrix;
@@ -757,14 +776,16 @@ RefinedCalibration CalibrationRefiner::finalize() {
             tMaxW = std::max(tMaxW, wo.tMid);
         }
         avgPeakNcc = nccSum / static_cast<double>(winOffsets.size());
-        if (tMaxW - tMinW >= 1.5) {
+        if (winOffsets.size() >= 4 && (tMaxW - tMinW) >= 8.0) {
             solveHuberDeming2D(wt, wy, ww, 1e6, 1.0, 0.0, initOffsetMs, solvedOffsetB, solvedOffsetA);
-            solvedOffsetB = std::max(-5.0, std::min(5.0, solvedOffsetB));
+            solvedOffsetB = std::max(-0.20, std::min(0.20, solvedOffsetB));
         } else {
             solvedOffsetA = solveHuberLocation1D(wy, ww, 1.0);
+            solvedOffsetB = 0.0;
         }
     } else if (winOffsets.size() == 1) {
         solvedOffsetA = winOffsets[0].offsetMs;
+        solvedOffsetB = 0.0;
         avgPeakNcc = winOffsets[0].peakNcc;
     }
 
@@ -800,11 +821,11 @@ RefinedCalibration CalibrationRefiner::finalize() {
                 varV += d * d;
             }
             const double stdV = std::sqrt(varV / static_cast<double>(nGood));
-            if (stdV >= 0.05 && nGood >= 10) {
+            if (stdV >= 0.08 && nGood >= 15 && meanInlier >= 0.58) {
                 double s = prior_.scale[axisIdx];
                 double b = out.bias[axisIdx];
                 solveHuberDeming2D(vArr, gArr, pairW, 0.04, 0.012, s, b, s, b);
-                outScale[axisIdx] = std::max(0.85, std::min(1.15, s));
+                outScale[axisIdx] = std::max(0.95, std::min(1.05, s));
                 std::vector<double> resB(nGood);
                 for (size_t k = 0; k < nGood; ++k) resB[k] = gArr[k] - outScale[axisIdx] * vArr[k];
                 outBias[axisIdx] = solveHuberLocation1D(resB, pairW, 0.010);
@@ -838,6 +859,10 @@ RefinedCalibration CalibrationRefiner::finalize() {
     double curFocalScale = initFocalScale;
 
     if (pointFrames_.size() >= 6) {
+        const double priorRs = (prior_.readoutMs > 1.0) ? prior_.readoutMs : 15.2;
+        const double rsMin = std::max(2.0, priorRs * 0.55);
+        const double rsMax = std::min(30.0, priorRs * 1.55);
+
         auto evalFlowCost = [&](double rsMs, double fScale, const double sc[3], const double bi[3]) -> double {
             const double fx = rawFx * fScale;
             const double fy = rawFy * fScale;
@@ -869,21 +894,23 @@ RefinedCalibration CalibrationRefiner::finalize() {
                 }
             }
             if (totalPts == 0) return 1e18;
-            const double focalPriorPenalty = 12.0 * (fScale - initFocalScale) * (fScale - initFocalScale);
-            return (totalCost / static_cast<double>(totalPts)) + focalPriorPenalty;
+            const double focalPriorPenalty = 6.0 * (fScale - initFocalScale) * (fScale - initFocalScale);
+            const double rsPriorPenalty = 0.02 * (rsMs - priorRs) * (rsMs - priorRs);
+            return (totalCost / static_cast<double>(totalPts)) + focalPriorPenalty + rsPriorPenalty;
         };
 
+        curReadoutMs = std::max(rsMin, std::min(rsMax, curReadoutMs));
         double bestRs = curReadoutMs;
         double bestCost = evalFlowCost(bestRs, curFocalScale, curScale, curBias);
-        for (int rs = -24; rs <= 24; rs += 2) {
-            const double c = evalFlowCost(static_cast<double>(rs), curFocalScale, curScale, curBias);
+        for (double rs = rsMin; rs <= rsMax + 1e-4; rs += 1.0) {
+            const double c = evalFlowCost(rs, curFocalScale, curScale, curBias);
             if (c < bestCost) {
                 bestCost = c;
-                bestRs = static_cast<double>(rs);
+                bestRs = rs;
             }
         }
-        double gsA = std::max(-25.0, bestRs - 2.0);
-        double gsB = std::min(25.0, bestRs + 2.0);
+        double gsA = std::max(rsMin, bestRs - 1.5);
+        double gsB = std::min(rsMax, bestRs + 1.5);
         constexpr double kInvPhi = 0.6180339887498949;
         double gsC = gsB - kInvPhi * (gsB - gsA);
         double gsD = gsA + kInvPhi * (gsB - gsA);
@@ -906,11 +933,11 @@ RefinedCalibration CalibrationRefiner::finalize() {
         }
         solvePerAxisScaleAndBias(curFocalScale / initFocalScale, curReadoutMs, curScale, curBias);
 
-        const double fStep[5] = {-0.03, -0.015, 0.0, 0.015, 0.03};
+        const double fStep[9] = {-0.08, -0.05, -0.03, -0.015, 0.0, 0.015, 0.03, 0.05, 0.08};
         double bestF = curFocalScale;
         double baseFCost = evalFlowCost(curReadoutMs, curFocalScale, curScale, curBias);
         for (double df : fStep) {
-            const double testF = std::max(0.88, std::min(1.15, curFocalScale + df));
+            const double testF = std::max(0.85, std::min(1.18, curFocalScale + df));
             double testScale[3], testBias[3];
             solvePerAxisScaleAndBias(testF / initFocalScale, curReadoutMs, testScale, testBias);
             const double c = evalFlowCost(curReadoutMs, testF, testScale, testBias);

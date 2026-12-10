@@ -54,6 +54,8 @@ public:
         bool motoActionMode = false
     );
 
+    void setInitialSync(const OpticalAutoSyncResult& initialSync);
+
     bool pushDownsampledLumaFrame(
         const uint8_t* luma,
         int width,
