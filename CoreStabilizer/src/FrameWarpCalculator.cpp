@@ -246,7 +246,9 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
     const std::vector<double>* residualShiftY,
     EdgeFillMode edgeFillMode,
     double userBaseZoom,
-    HorizonMode horizonMode
+    HorizonMode horizonMode,
+    const std::vector<double>* residualScaleMult,
+    const std::vector<double>* residualRollRad
 ) {
     WarpComputationResult res;
     const size_t n = traj.poses.size();
@@ -254,9 +256,15 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
 
     const bool hasResidual = (residualShiftX != nullptr && residualShiftY != nullptr &&
                               residualShiftX->size() == n && residualShiftY->size() == n);
-    auto getShift = [&](size_t idx) -> std::pair<double, double> {
+    const bool hasScale = (residualScaleMult != nullptr && residualScaleMult->size() == n);
+    const bool hasResRoll = (residualRollRad != nullptr && residualRollRad->size() == n);
+    auto getRawShift = [&](size_t idx) -> std::pair<double, double> {
         if (!hasResidual) return {0.0, 0.0};
         return {(*residualShiftX)[idx], (*residualShiftY)[idx]};
+    };
+    auto getRawRoll = [&](size_t idx) -> double {
+        if (!hasResRoll) return 0.0;
+        return (*residualRollRad)[idx];
     };
 
     const double dt = (nominalFps > 1.0) ? (1.0 / nominalFps) : (1.0 / 30.0);
@@ -264,9 +272,12 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
     const double baseZoom = std::max(1.0, userBaseZoom);
     const double effMaxZoom = (maxZoomLimit > 1.0) ? std::max(baseZoom, maxZoomLimit * baseZoom) : 0.0;
 
-    auto evalSliceZoom = [&](size_t i, const Quat& qSm, const std::pair<double, double>& shift) -> double {
+    auto evalSliceZoom = [&](size_t i, const Quat& qSm, const std::pair<double, double>& shift, double visRollRad) -> double {
+        const Quat qVisRoll = (std::fabs(visRollRad) > 1e-6)
+            ? lie::expSO3(Vec3(0.0, 0.0, visRollRad))
+            : Quat::identity();
         double zReq = computeRequiredZoom(
-            (traj.poses[i].qRawMid.conjugate() * qSm).normalized(),
+            (qVisRoll * (traj.poses[i].qRawMid.conjugate() * qSm)).normalized(),
             profile.inWidth, profile.inHeight,
             profile.fx, profile.fy, profile.cx, profile.cy,
             profile.k1, profile.k2, profile.p1, profile.p2,
@@ -277,14 +288,14 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
             const Quat qTop = sampleImuOrientationAt(imuStates, tMid - 0.5 * profile.readoutTimeSec);
             const Quat qBot = sampleImuOrientationAt(imuStates, tMid + 0.5 * profile.readoutTimeSec);
             zReq = std::max(zReq, computeRequiredZoom(
-                (qTop.conjugate() * qSm).normalized(),
+                (qVisRoll * (qTop.conjugate() * qSm)).normalized(),
                 profile.inWidth, profile.inHeight,
                 profile.fx, profile.fy, profile.cx, profile.cy,
                 profile.k1, profile.k2, profile.p1, profile.p2,
                 4.0, shift.first, shift.second, profile.outWidth, profile.outHeight
             ));
             zReq = std::max(zReq, computeRequiredZoom(
-                (qBot.conjugate() * qSm).normalized(),
+                (qVisRoll * (qBot.conjugate() * qSm)).normalized(),
                 profile.inWidth, profile.inHeight,
                 profile.fx, profile.fy, profile.cx, profile.cy,
                 profile.k1, profile.k2, profile.p1, profile.p2,
@@ -294,13 +305,14 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
         return std::max(baseZoom, zReq);
     };
 
-    // Step 1: Horizon-Preserving Iterative Trajectory Pull-back (never sacrifices horizon roll!)
+    // Priority 1 & 2 (Step 1): Horizon-Preserving Iterative Trajectory Pull-back (never steals budget for 2D/6D!)
     std::vector<Quat> adjustedSmooth(n);
     std::vector<Quat> qAnchor(n);
     std::vector<Quat> qSavedTwist(n, Quat::identity());
     std::vector<double> zTwistFloor(n, baseZoom);
     const Vec3 zAxis(0.0, 0.0, 1.0);
     const bool keepHorizonRoll = (horizonMode != HorizonMode::Off);
+    const std::pair<double, double> zeroShift{0.0, 0.0};
 
     for (size_t i = 0; i < n; ++i) {
         adjustedSmooth[i] = traj.poses[i].qSmooth;
@@ -310,7 +322,7 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
             lie::decomposeSwingTwist(qCorrFull, zAxis, qSw, qTw);
             qSavedTwist[i] = qTw;
             qAnchor[i] = (traj.poses[i].qRawMid * qTw).normalized();
-            zTwistFloor[i] = evalSliceZoom(i, qAnchor[i], getShift(i));
+            zTwistFloor[i] = evalSliceZoom(i, qAnchor[i], zeroShift, 0.0);
         } else {
             qAnchor[i] = traj.poses[i].qRawMid;
             zTwistFloor[i] = baseZoom;
@@ -321,8 +333,7 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
         std::vector<double> pullFactor(n, 1.0);
         bool anyPull = false;
         for (size_t i = 0; i < n; ++i) {
-            const auto shift = getShift(i);
-            const double zReq = evalSliceZoom(i, adjustedSmooth[i], shift);
+            const double zReq = evalSliceZoom(i, adjustedSmooth[i], zeroShift, 0.0);
             const double effFrameCap = std::min(2.55, std::max(effMaxZoom, zTwistFloor[i] * 1.14));
             if (zReq > effFrameCap) {
                 anyPull = true;
@@ -330,7 +341,7 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
                 for (int iter = 0; iter < 12; ++iter) {
                     const double mid = 0.5 * (lo + hi);
                     const Quat qTest = Quat::slerp(qAnchor[i], adjustedSmooth[i], mid);
-                    if (evalSliceZoom(i, qTest, shift) <= effFrameCap) {
+                    if (evalSliceZoom(i, qTest, zeroShift, 0.0) <= effFrameCap) {
                         lo = mid;
                     } else {
                         hi = mid;
@@ -389,14 +400,75 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
         }
     }
 
-    // Step 2: Minimum safe zoom per frame across all RS slices & 2D shifts
-    std::vector<double> zMin(n, baseZoom);
+    // Priority 3 (Step 1B): Adaptive 2D/6D Residual Yielding within zoom budget
+    std::vector<double> appliedShiftX(n, 0.0), appliedShiftY(n, 0.0), appliedRoll(n, 0.0);
     for (size_t i = 0; i < n; ++i) {
-        zMin[i] = evalSliceZoom(i, adjustedSmooth[i], getShift(i));
+        const auto s = getRawShift(i);
+        appliedShiftX[i] = s.first;
+        appliedShiftY[i] = s.second;
+        appliedRoll[i] = getRawRoll(i);
     }
 
-    // Step 3: Cinema Anti-Spike Dynamic Zoom OR Fixed Crop (0% breathing)
-    std::vector<double> zSmooth = zMin;
+    if (effMaxZoom > 1.0 && (hasResidual || hasResRoll)) {
+        std::vector<double> resGain(n, 1.0);
+        bool anyYield = false;
+        for (size_t i = 0; i < n; ++i) {
+            const double sx = appliedShiftX[i];
+            const double sy = appliedShiftY[i];
+            const double rr = appliedRoll[i];
+            if (std::fabs(sx) < 1e-6 && std::fabs(sy) < 1e-6 && std::fabs(rr) < 1e-7) continue;
+
+            const double effFrameCap = std::min(2.55, std::max(effMaxZoom, zTwistFloor[i] * 1.14));
+            if (evalSliceZoom(i, adjustedSmooth[i], {sx, sy}, rr) > effFrameCap) {
+                anyYield = true;
+                double lo = 0.0, hi = 1.0;
+                for (int iter = 0; iter < 10; ++iter) {
+                    const double mid = 0.5 * (lo + hi);
+                    if (evalSliceZoom(i, adjustedSmooth[i], {sx * mid, sy * mid}, rr * mid) <= effFrameCap) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                resGain[i] = lo;
+            }
+        }
+        if (anyYield) {
+            const double alphaYield = std::exp(-dt / 0.25);
+            for (size_t i = 1; i < n; ++i) {
+                resGain[i] = std::min(resGain[i], alphaYield * resGain[i - 1] + (1.0 - alphaYield) * resGain[i]);
+            }
+            for (size_t i = n - 1; i > 0; --i) {
+                const size_t idx = i - 1;
+                resGain[idx] = std::min(resGain[idx], alphaYield * resGain[idx + 1] + (1.0 - alphaYield) * resGain[idx]);
+            }
+            for (size_t i = 0; i < n; ++i) {
+                appliedShiftX[i] *= resGain[i];
+                appliedShiftY[i] *= resGain[i];
+                appliedRoll[i] *= resGain[i];
+            }
+        }
+    }
+
+    // Step 2: Minimum safe zoom per frame across all RS slices & 6-axis shifts + Z-scale headroom
+    std::vector<double> zMin(n, baseZoom);
+    std::vector<double> effScaleMult(n, 1.0);
+    std::vector<double> zMinForEnvelope(n, baseZoom);
+    for (size_t i = 0; i < n; ++i) {
+        zMin[i] = evalSliceZoom(i, adjustedSmooth[i], {appliedShiftX[i], appliedShiftY[i]}, appliedRoll[i]);
+        double s = hasScale ? std::min(1.045, std::max(0.955, (*residualScaleMult)[i])) : 1.0;
+        if (effMaxZoom > 1.0 && s < 1.0) {
+            const double effFrameCap = std::min(2.55, std::max(effMaxZoom, zTwistFloor[i] * 1.14));
+            if (zMin[i] / s > effFrameCap) {
+                s = std::min(1.0, zMin[i] / std::max(zMin[i], effFrameCap));
+            }
+        }
+        effScaleMult[i] = s;
+        zMinForEnvelope[i] = std::max(baseZoom, zMin[i] / effScaleMult[i]);
+    }
+
+    // Step 3: Cinema Anti-Spike Dynamic Zoom OR Fixed Crop (0% breathing) on zMinForEnvelope
+    std::vector<double> zSmooth = zMinForEnvelope;
     if (dynamicZoomEnabled) {
         const double effFps = (nominalFps > 1.0) ? nominalFps : 30.0;
         const int holdFrames = std::max(4, static_cast<int>(std::round(0.65 * effFps)));
@@ -405,9 +477,9 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
         std::vector<double> zHold(n, baseZoom);
         for (size_t i = 0; i < n; ++i) {
             const int kLo = std::max(0, static_cast<int>(i) - holdFrames);
-            double peak = zMin[i];
+            double peak = zMinForEnvelope[i];
             for (int k = kLo; k <= static_cast<int>(i); ++k) {
-                peak = std::max(peak, zMin[static_cast<size_t>(k)]);
+                peak = std::max(peak, zMinForEnvelope[static_cast<size_t>(k)]);
             }
             zHold[i] = peak;
         }
@@ -436,18 +508,18 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
                 const double cand = 1.0 + w * (zRel[static_cast<size_t>(k)] - 1.0);
                 zMax = std::max(zMax, cand);
             }
-            zSmooth[i] = std::max(zMin[i], zMax);
+            zSmooth[i] = std::max(zMinForEnvelope[i], zMax);
         }
 
         std::vector<double> zPolished = zSmooth;
         for (size_t i = 1; i + 1 < n; ++i) {
             const double val = 0.25 * zSmooth[i - 1] + 0.50 * zSmooth[i] + 0.25 * zSmooth[i + 1];
-            zPolished[i] = std::max(zMin[i], val);
+            zPolished[i] = std::max(zMinForEnvelope[i], val);
         }
         zSmooth = std::move(zPolished);
     } else {
         double staticMax = baseZoom;
-        for (double z : zMin) {
+        for (double z : zMinForEnvelope) {
             staticMax = std::max(staticMax, z);
         }
         std::fill(zSmooth.begin(), zSmooth.end(), staticMax);
@@ -462,18 +534,24 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
     std::vector<double> finalZooms(n, 1.0);
 
     for (size_t i = 0; i < n; ++i) {
-        const auto shift = getShift(i);
-        double zFinal = zSmooth[i];
+        const double shiftX = appliedShiftX[i];
+        const double shiftY = appliedShiftY[i];
+        const double visRoll = appliedRoll[i];
+        const Quat qVisRoll = (std::fabs(visRoll) > 1e-6)
+            ? lie::expSO3(Vec3(0.0, 0.0, visRoll))
+            : Quat::identity();
+
+        double zFinal = zSmooth[i] * effScaleMult[i];
         if (edgeFillMode == EdgeFillMode::StandardCrop || edgeFillMode == EdgeFillMode::MirrorEdge) {
             // Strict zero-black-corner guarantee: never clamp below zMin[i]
             zFinal = std::max(zMin[i], zFinal);
         } else {
-            // TemporalFullFrame: allow at most 3.5% temporal edge recovery when angular speed < 1.2 rad/s,
-            // while NEVER clipping horizon roll zoom floor and disabling temporal edge borrow under violent shake
+            // TemporalFullFrame: allow at most 3.5% temporal edge recovery when angular speed < 1.2 rad/s
+            // and 2D translational shift <= 15 px, while NEVER clipping horizon roll zoom floor
             const double omegaFrame = (i > 0)
                 ? (lie::geodesicAngle(traj.poses[i - 1].qRawMid, traj.poses[i].qRawMid) / std::max(dt, 1e-4))
                 : 0.0;
-            const double safeTemporalFloor = (omegaFrame >= 1.2)
+            const double safeTemporalFloor = (omegaFrame >= 1.2 || std::hypot(shiftX, shiftY) > 15.0)
                 ? zMin[i]
                 : std::max(baseZoom, std::max(zTwistFloor[i], zMin[i] * 0.965));
             if (effMaxZoom > 1.0) {
@@ -483,11 +561,11 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
         }
         finalZooms[i] = zFinal;
 
-        const Quat qCorrMid = (traj.poses[i].qRawMid.conjugate() * adjustedSmooth[i]).normalized();
+        const Quat qCorrMid = (qVisRoll * (traj.poses[i].qRawMid.conjugate() * adjustedSmooth[i])).normalized();
         HCWarpMatrixPacket pkt{};
         computeInverseHomography(
             qCorrMid, profile.fx, profile.fy, profile.cx, profile.cy, zFinal, pkt.m,
-            shift.first, shift.second,
+            shiftX, shiftY,
             static_cast<double>(profile.outWidth), static_cast<double>(profile.outHeight)
         );
         pkt.zoomUsed = static_cast<float>(zFinal);
@@ -500,10 +578,10 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
                 const double frac = (static_cast<double>(s) / static_cast<double>(kWarpRollingShutterSlices - 1)) - 0.5;
                 const double tRow = traj.poses[i].timestampMidSec + frac * profile.readoutTimeSec;
                 const Quat qRawRow = sampleImuOrientationAt(imuStates, tRow);
-                const Quat qCorrRow = (qRawRow.conjugate() * adjustedSmooth[i]).normalized();
+                const Quat qCorrRow = (qVisRoll * (qRawRow.conjugate() * adjustedSmooth[i])).normalized();
                 computeInverseHomography(
                     qCorrRow, profile.fx, profile.fy, profile.cx, profile.cy, zFinal, lut.sliceH[s],
-                    shift.first, shift.second,
+                    shiftX, shiftY,
                     static_cast<double>(profile.outWidth), static_cast<double>(profile.outHeight)
                 );
             } else {
@@ -519,6 +597,9 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
 
     res.sub1HzZoomCurve = lowPassFilterZoomSub1Hz(finalZooms, nominalFps);
     res.adjustedSmoothQuats = std::move(adjustedSmooth);
+    res.appliedShiftX = std::move(appliedShiftX);
+    res.appliedShiftY = std::move(appliedShiftY);
+    res.appliedResRollRad = std::move(appliedRoll);
     res.avgZoom = sumZoom / static_cast<double>(n);
     return res;
 }

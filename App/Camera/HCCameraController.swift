@@ -56,7 +56,7 @@ final class HCCameraController: NSObject {
 
     private(set) var currentMode: HCCameraMode = .action
     private(set) var currentFormatOption: HCVideoFormatOption = .openGate4x3
-    private(set) var currentPreset: HCActionPreset = .smoothDaily
+    private(set) var currentPreset: HCActionPreset = .actionPro
     private(set) var currentHorizonMode: HCHorizonLockModeObjC = .lock360
     private(set) var currentShutterCap: HCShutterCapOption = .auto
     private(set) var isTorchOn = false

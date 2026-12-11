@@ -33,6 +33,9 @@ struct WarpComputationResult {
     std::vector<HCWarpFrameLUT> frameLUTs;
     std::vector<double> sub1HzZoomCurve;
     std::vector<Quat> adjustedSmoothQuats;
+    std::vector<double> appliedShiftX;
+    std::vector<double> appliedShiftY;
+    std::vector<double> appliedResRollRad;
     double minZoom = 1.0;
     double maxZoom = 1.0;
     double avgZoom = 1.0;
@@ -99,7 +102,9 @@ public:
         const std::vector<double>* residualShiftY = nullptr,
         EdgeFillMode edgeFillMode = EdgeFillMode::TemporalFullFrame,
         double userBaseZoom = 1.0,
-        HorizonMode horizonMode = HorizonMode::Lock360
+        HorizonMode horizonMode = HorizonMode::Lock360,
+        const std::vector<double>* residualScaleMult = nullptr,
+        const std::vector<double>* residualRollRad = nullptr
     );
 
     /// Computes exact 360-deg horizon-locked inverse homography for an 8MP / Square still photo

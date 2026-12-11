@@ -33,7 +33,7 @@ final class HCQuickDrawerView: UIView {
     private func setupViews() {
         let yellow = UIColor(red: 1.0, green: 0.84, blue: 0.04, alpha: 1.0)
         presetControl.translatesAutoresizingMaskIntoConstraints = false
-        presetControl.selectedSegmentIndex = 0
+        presetControl.selectedSegmentIndex = 1
         presetControl.tintColor = yellow
         presetControl.setTitleTextAttributes([.font: UIFont.systemFont(ofSize: 9.5, weight: .semibold)], for: .normal)
         presetControl.addTarget(self, action: #selector(handlePreset), for: .valueChanged)

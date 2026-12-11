@@ -1090,10 +1090,16 @@ void downsampleLumaBox(
     _traj = hc::LookaheadTrajectorySolver::solveFullClip(_imuStates, frameTs, _sensor, trajCfg);
     if (!_traj.valid) return NO;
 
-    // 5. Optional 2D Gyro-Rectified Footstep Bounce Polish (160x90)
+    // 5. 6-Axis Visual Residual Engine (RS-aware 160x90 X/Y + Z-scale + micro-roll)
     hc::Translational2DResult t2dRes;
     if (_enable2D && !_params.motoMode && _pending2DFrames.size() >= 3) {
-        _trans2D.reset(_sensor, _traj, 0.72);
+        double eis6Strength = 0.80;
+        if (_params.maxZoomCap >= 1.80) {
+            eis6Strength = 1.00;
+        } else if (_params.maxZoomCap >= 1.50 || _params.smoothness >= 0.87) {
+            eis6Strength = 0.95;
+        }
+        _trans2D.reset(_sensor, _traj, eis6Strength, &_imuStates, _params.maxZoomCap);
         for (size_t i = 0; i < _pending2DFrames.size(); ++i) {
             _trans2D.feedLumaFrame(i, _pending2DFrames[i].data(), _pending2DW, _pending2DH, _pending2DW);
         }
@@ -1116,7 +1122,9 @@ void downsampleLumaBox(
         t2dRes.valid ? &t2dRes.shiftYBase : nullptr,
         fillMode,
         _params.userBaseZoom,
-        _params.horizonMode
+        _params.horizonMode,
+        t2dRes.valid ? &t2dRes.scaleMult : nullptr,
+        t2dRes.valid ? &t2dRes.resRollRad : nullptr
     );
 
     _frameCount = _traj.poses.size();
@@ -1236,11 +1244,15 @@ void downsampleLumaBox(
         if (hc::lie::geodesicAngle(_traj.poses[he.poseIndex].qRawMid, _traj.poses[safeIdx].qRawMid) > 0.105) {
             continue; // Skip history frame > 6.0 deg away to prevent un-deskewed ghosting
         }
-        const hc::Quat qCorrHist = (_traj.poses[he.poseIndex].qRawMid.conjugate() * _warpResult.adjustedSmoothQuats[safeIdx]).normalized();
+        const double ax = (safeIdx < _warpResult.appliedShiftX.size()) ? _warpResult.appliedShiftX[safeIdx] : 0.0;
+        const double ay = (safeIdx < _warpResult.appliedShiftY.size()) ? _warpResult.appliedShiftY[safeIdx] : 0.0;
+        const double ar = (safeIdx < _warpResult.appliedResRollRad.size()) ? _warpResult.appliedResRollRad[safeIdx] : 0.0;
+        const hc::Quat qVisRollHist = (std::fabs(ar) > 1e-6) ? hc::lie::expSO3(hc::Vec3(0.0, 0.0, ar)) : hc::Quat::identity();
+        const hc::Quat qCorrHist = (qVisRollHist * (_traj.poses[he.poseIndex].qRawMid.conjugate() * _warpResult.adjustedSmoothQuats[safeIdx])).normalized();
         float hMat[9];
         hc::FrameWarpCalculator::computeInverseHomography(
             qCorrHist, _sensor.fx, _sensor.fy, _sensor.cx, _sensor.cy,
-            static_cast<double>(lut.zoomUsed), hMat, 0.0, 0.0,
+            static_cast<double>(lut.zoomUsed), hMat, ax, ay,
             static_cast<double>(outW), static_cast<double>(outH)
         );
         uni.histH[activeHistCount].hRow0 = simd_make_float4(hMat[0], hMat[1], hMat[2], 0.0f);

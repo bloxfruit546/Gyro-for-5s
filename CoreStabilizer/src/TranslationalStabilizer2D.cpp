@@ -13,6 +13,79 @@ namespace hc {
 
 namespace {
 
+constexpr double kPi = 3.14159265358979323846;
+
+Quat sampleImuAt(const std::vector<VQFImuState>& states, double t) {
+    if (states.empty()) return Quat::identity();
+    if (states.size() == 1) return states.front().qWC;
+    if (t <= states.front().timestampSec) {
+        return lie::integrateStep(states.front().qWC, states.front().omegaCam, std::max(-0.10, t - states.front().timestampSec));
+    }
+    if (t >= states.back().timestampSec) {
+        return lie::integrateStep(states.back().qWC, states.back().omegaCam, std::min(0.10, t - states.back().timestampSec));
+    }
+    auto it = std::lower_bound(
+        states.begin(), states.end(), t,
+        [](const VQFImuState& s, double ts) { return s.timestampSec < ts; }
+    );
+    if (it == states.begin()) return it->qWC;
+    const VQFImuState& s1 = *it;
+    const VQFImuState& s0 = *(it - 1);
+    const double span = s1.timestampSec - s0.timestampSec;
+    if (span <= 1e-9) return s0.qWC;
+    return lie::hermiteInterpolateSO3(s0.qWC, s0.omegaCam, s1.qWC, s1.omegaCam, span, (t - s0.timestampSec) / span);
+}
+
+void rectifyRSUnzoomedFrame(
+    const uint8_t* srcDown, int w, int h,
+    const Quat& qRef, double tMid, double readoutTimeSec,
+    const std::vector<VQFImuState>& imuStates,
+    double fxS, double fyS, double cxS, double cyS,
+    uint8_t* outRect, uint8_t* outMask
+) {
+    constexpr int kBands = 16;
+    float H_band[kBands][9];
+    for (int b = 0; b < kBands; ++b) {
+        const double frac = (static_cast<double>(b) / static_cast<double>(kBands - 1)) - 0.5;
+        const Quat qRow = sampleImuAt(imuStates, tMid + frac * readoutTimeSec);
+        const Quat qCorr = (qRow.conjugate() * qRef).normalized();
+        FrameWarpCalculator::computeInverseHomography(qCorr, fxS, fyS, cxS, cyS, 1.0, H_band[b]);
+    }
+
+    const double minX = 2.0;
+    const double maxX = static_cast<double>(w - 3);
+    const double minY = 2.0;
+    const double maxY = static_cast<double>(h - 3);
+
+    for (int y = 0; y < h; ++y) {
+        const double py = static_cast<double>(y) + 0.5;
+        const double bPos = (py / static_cast<double>(h)) * static_cast<double>(kBands - 1);
+        const int b = std::min(kBands - 1, std::max(0, static_cast<int>(std::lround(bPos))));
+        const float* H = H_band[b];
+        uint8_t* rOut = outRect + y * w;
+        uint8_t* mOut = outMask + y * w;
+        for (int x = 0; x < w; ++x) {
+            const double px = static_cast<double>(x) + 0.5;
+            const double wVal = static_cast<double>(H[6]) * px + static_cast<double>(H[7]) * py + static_cast<double>(H[8]);
+            if (wVal <= 0.15) {
+                rOut[x] = 0;
+                mOut[x] = 0;
+                continue;
+            }
+            const double sx = (static_cast<double>(H[0]) * px + static_cast<double>(H[1]) * py + static_cast<double>(H[2])) / wVal - 0.5;
+            const double sy = (static_cast<double>(H[3]) * px + static_cast<double>(H[4]) * py + static_cast<double>(H[5])) / wVal - 0.5;
+            if (sx < minX || sx > maxX || sy < minY || sy > maxY) {
+                rOut[x] = 0;
+                mOut[x] = 0;
+                continue;
+            }
+            const double val = sampleBilinearU8(srcDown, w, sx, sy);
+            rOut[x] = static_cast<uint8_t>(std::min(255.0, std::max(0.0, val + 0.5)));
+            mOut[x] = 1;
+        }
+    }
+}
+
 void downsampleBoxAvg(
     const uint8_t* src, int srcW, int srcH, int srcStride,
     uint8_t* dst, int dstW, int dstH
@@ -150,7 +223,7 @@ bool refinePatchLK2(
     int u0, int v0, int patchW, int patchH,
     double& ioDu, double& ioDv
 ) {
-    for (int iter = 0; iter < 2; ++iter) {
+    for (int iter = 0; iter < 3; ++iter) {
         double gxx = 0.0, gxy = 0.0, gyy = 0.0;
         double bx = 0.0, by = 0.0;
 
@@ -194,18 +267,25 @@ bool refinePatchLK2(
 void TranslationalStabilizer2D::reset(
     const SensorFormatProfile& profile,
     const FullClipTrajectoryResult& traj,
-    double strength
+    double strength,
+    const std::vector<VQFImuState>* imuStates,
+    double maxZoomCap
 ) {
     profile_ = profile;
     rawQuats_.clear();
     smoothQuats_.clear();
+    frameMidTimes_.clear();
     rawQuats_.reserve(traj.poses.size());
     smoothQuats_.reserve(traj.poses.size());
+    frameMidTimes_.reserve(traj.poses.size());
     for (const auto& p : traj.poses) {
         rawQuats_.push_back(p.qRawMid);
         smoothQuats_.push_back(p.qSmooth);
+        frameMidTimes_.push_back(p.timestampMidSec);
     }
+    imuStates_ = imuStates;
     strength_ = std::min(1.0, std::max(0.0, strength));
+    maxZoomCap_ = (maxZoomCap > 1.05) ? maxZoomCap : 1.55;
 
     if (profile.inHeight > profile.inWidth) {
         rectW_ = 90;
@@ -217,6 +297,7 @@ void TranslationalStabilizer2D::reset(
 
     const size_t nPix = static_cast<size_t>(rectW_ * rectH_);
     scratchDown_.assign(nPix, 0);
+    prevRaw_.assign(nPix, 0);
     prevRect_.assign(nPix, 0);
     currRect_.assign(nPix, 0);
     prevMask_.assign(nPix, 0);
@@ -234,6 +315,7 @@ void TranslationalStabilizer2D::feedLumaFrame(size_t frameIndex, const uint8_t* 
     downsampleBoxAvg(fullLuma, srcW, srcH, srcStride, scratchDown_.data(), rectW_, rectH_);
 
     if (!hasPrev_) {
+        prevRaw_ = scratchDown_;
         prevRect_ = scratchDown_;
         prevMask_.assign(static_cast<size_t>(rectW_ * rectH_), 1);
         hasPrev_ = true;
@@ -242,35 +324,63 @@ void TranslationalStabilizer2D::feedLumaFrame(size_t frameIndex, const uint8_t* 
 
     const size_t nTraj = rawQuats_.size();
     Quat qCorr = Quat::identity();
+    Quat qPrevMid = Quat::identity();
     double estOmega = 0.0;
+    size_t qCur = 0;
+    size_t qPrev = 0;
     if (nTraj > 0 && frameIndex > 0) {
-        const size_t qCur = std::min(frameIndex, nTraj - 1);
-        const size_t qPrev = std::min(frameIndex - 1, nTraj - 1);
-        qCorr = (rawQuats_[qCur].conjugate() * rawQuats_[qPrev]).normalized();
-        const double stepAngle = lie::geodesicAngle(rawQuats_[qPrev], rawQuats_[qCur]);
+        qCur = std::min(frameIndex, nTraj - 1);
+        qPrev = std::min(frameIndex - 1, nTraj - 1);
+        qPrevMid = rawQuats_[qPrev];
+        qCorr = (rawQuats_[qCur].conjugate() * qPrevMid).normalized();
+        const double stepAngle = lie::geodesicAngle(qPrevMid, rawQuats_[qCur]);
         estOmega = stepAngle * ((profile_.nominalFps > 1.0) ? profile_.nominalFps : 30.0);
     }
 
-    if (estOmega >= 1.35) {
+    const bool useRS = (imuStates_ != nullptr && !imuStates_->empty() &&
+                        std::fabs(profile_.readoutTimeSec) > 1e-5 &&
+                        frameIndex > 0 && qCur < frameMidTimes_.size() && qPrev < frameMidTimes_.size());
+    const double omegaSkip = useRS ? 2.60 : 1.35;
+    if (estOmega >= omegaSkip) {
+        prevRaw_ = scratchDown_;
         prevRect_ = scratchDown_;
         prevMask_.assign(static_cast<size_t>(rectW_ * rectH_), 1);
         hasPrev_ = true;
         return;
     }
+    const double atten = useRS
+        ? ((estOmega > 1.50) ? std::max(0.0, (2.60 - estOmega) / 1.10) : 1.0)
+        : ((estOmega > 0.65) ? std::max(0.0, (1.35 - estOmega) / 0.70) : 1.0);
 
     const double scaleX = static_cast<double>(rectW_) / static_cast<double>(profile_.inWidth);
     const double scaleY = static_cast<double>(rectH_) / static_cast<double>(profile_.inHeight);
-    rectifyUnzoomedFrame(
-        scratchDown_.data(), rectW_, rectH_, qCorr,
-        profile_.fx * scaleX,
-        profile_.fy * scaleY,
-        profile_.cx * scaleX,
-        profile_.cy * scaleY,
-        currRect_.data(), currMask_.data()
-    );
+    const double fxS = profile_.fx * scaleX;
+    const double fyS = profile_.fy * scaleY;
+    const double cxS = profile_.cx * scaleX;
+    const double cyS = profile_.cy * scaleY;
+
+    if (useRS) {
+        rectifyRSUnzoomedFrame(
+            prevRaw_.data(), rectW_, rectH_, qPrevMid,
+            frameMidTimes_[qPrev], profile_.readoutTimeSec, *imuStates_,
+            fxS, fyS, cxS, cyS, prevRect_.data(), prevMask_.data()
+        );
+        rectifyRSUnzoomedFrame(
+            scratchDown_.data(), rectW_, rectH_, qPrevMid,
+            frameMidTimes_[qCur], profile_.readoutTimeSec, *imuStates_,
+            fxS, fyS, cxS, cyS, currRect_.data(), currMask_.data()
+        );
+    } else {
+        prevRect_ = prevRaw_;
+        prevMask_.assign(static_cast<size_t>(rectW_ * rectH_), 1);
+        rectifyUnzoomedFrame(
+            scratchDown_.data(), rectW_, rectH_, qCorr,
+            fxS, fyS, cxS, cyS, currRect_.data(), currMask_.data()
+        );
+    }
 
     if (frameIndex < deltas_.size()) {
-        const int searchRad = 6;
+        const int searchRad = 8;
         const int gridCols = (rectW_ >= rectH_) ? 6 : 4;
         const int gridRows = (rectW_ >= rectH_) ? 4 : 6;
         const int patchW = (rectW_ >= rectH_) ? 20 : 16;
@@ -279,6 +389,7 @@ void TranslationalStabilizer2D::feedLumaFrame(size_t frameIndex, const uint8_t* 
         const int usableH = rectH_ - 2 * searchRad - patchH;
 
         struct Obs2D {
+            double x, y;
             double du, dv;
         };
         std::vector<Obs2D> obs;
@@ -323,19 +434,48 @@ void TranslationalStabilizer2D::feedLumaFrame(size_t frameIndex, const uint8_t* 
                     continue;
                 }
 
-                int bestDu = 0, bestDv = 0;
-                double bestZncc = -1.0;
-                for (int dv = -searchRad; dv <= searchRad; ++dv) {
-                    for (int du = -searchRad; du <= searchRad; ++du) {
+                int top1Du = 0, top1Dv = 0;
+                double top1Zncc = -1.0;
+                int top2Du = 0, top2Dv = 0;
+                double top2Zncc = -1.0;
+                for (int dv = -searchRad; dv <= searchRad; dv += 2) {
+                    for (int du = -searchRad; du <= searchRad; du += 2) {
                         const double zncc = computePatchZNCC(
                             prevRect_.data(), rectW_, u0, v0,
                             currRect_.data(), rectW_, u0 + du, v0 + dv,
                             patchW, patchH
                         );
-                        if (zncc > bestZncc) {
-                            bestZncc = zncc;
-                            bestDu = du;
-                            bestDv = dv;
+                        if (zncc > top1Zncc) {
+                            top2Zncc = top1Zncc; top2Du = top1Du; top2Dv = top1Dv;
+                            top1Zncc = zncc; top1Du = du; top1Dv = dv;
+                        } else if (zncc > top2Zncc) {
+                            top2Zncc = zncc; top2Du = du; top2Dv = dv;
+                        }
+                    }
+                }
+
+                int bestDu = top1Du, bestDv = top1Dv;
+                double bestZncc = top1Zncc;
+                const int candDu[2] = {top1Du, top2Du};
+                const int candDv[2] = {top1Dv, top2Dv};
+                const int numCand = (top2Zncc > -0.5) ? 2 : 1;
+                for (int c = 0; c < numCand; ++c) {
+                    const int dvLo = std::max(-searchRad, candDv[c] - 1);
+                    const int dvHi = std::min(searchRad, candDv[c] + 1);
+                    const int duLo = std::max(-searchRad, candDu[c] - 1);
+                    const int duHi = std::min(searchRad, candDu[c] + 1);
+                    for (int dv = dvLo; dv <= dvHi; ++dv) {
+                        for (int du = duLo; du <= duHi; ++du) {
+                            const double zncc = computePatchZNCC(
+                                prevRect_.data(), rectW_, u0, v0,
+                                currRect_.data(), rectW_, u0 + du, v0 + dv,
+                                patchW, patchH
+                            );
+                            if (zncc > bestZncc) {
+                                bestZncc = zncc;
+                                bestDu = du;
+                                bestDv = dv;
+                            }
                         }
                     }
                 }
@@ -364,53 +504,135 @@ void TranslationalStabilizer2D::feedLumaFrame(size_t frameIndex, const uint8_t* 
                     continue;
                 }
 
-                obs.push_back({fDu, fDv});
+                const double px = (static_cast<double>(u0) + 0.5 * static_cast<double>(patchW)) - cxS;
+                const double py = (static_cast<double>(v0) + 0.5 * static_cast<double>(patchH)) - cyS;
+                obs.push_back({px, py, fDu, fDv});
             }
         }
 
         if (obs.size() >= 3) {
             int bestInliers = -1;
             double bestErrSum = 1e18;
-            double bestX = 0.0, bestY = 0.0;
+            double bestTx = 0.0, bestTy = 0.0, bestA = 0.0, bestB = 0.0;
             constexpr double kThresh = 0.45;
 
-            for (size_t i = 0; i < obs.size(); ++i) {
+            auto evalCandidate = [&](double cTx, double cTy, double cA, double cB, double tieBonus) {
                 int inliers = 0;
                 double errSum = 0.0;
                 for (size_t j = 0; j < obs.size(); ++j) {
-                    const double e = std::hypot(obs[j].du - obs[i].du, obs[j].dv - obs[i].dv);
+                    const double predU = cTx + cA * obs[j].x - cB * obs[j].y;
+                    const double predV = cTy + cB * obs[j].x + cA * obs[j].y;
+                    const double e = std::hypot(obs[j].du - predU, obs[j].dv - predV);
                     if (e <= kThresh) {
                         ++inliers;
                         errSum += e;
+                    } else {
+                        errSum += kThresh;
                     }
                 }
-                if (inliers > bestInliers || (inliers == bestInliers && errSum < bestErrSum)) {
+                const double adjErr = errSum - tieBonus;
+                if (inliers > bestInliers || (inliers == bestInliers && adjErr < bestErrSum)) {
                     bestInliers = inliers;
-                    bestErrSum = errSum;
-                    bestX = obs[i].du;
-                    bestY = obs[i].dv;
+                    bestErrSum = adjErr;
+                    bestTx = cTx;
+                    bestTy = cTy;
+                    bestA = cA;
+                    bestB = cB;
+                }
+            };
+
+            for (size_t i = 0; i < obs.size(); ++i) {
+                evalCandidate(obs[i].du, obs[i].dv, 0.0, 0.0, 0.0002);
+            }
+            for (size_t i = 0; i < obs.size(); ++i) {
+                for (size_t j = i + 1; j < obs.size(); ++j) {
+                    const double dx = obs[j].x - obs[i].x;
+                    const double dy = obs[j].y - obs[i].y;
+                    const double d2 = dx * dx + dy * dy;
+                    if (d2 < 625.0) continue;
+                    const double ddu = obs[j].du - obs[i].du;
+                    const double ddv = obs[j].dv - obs[i].dv;
+                    const double a = (ddu * dx + ddv * dy) / d2;
+                    const double b = (ddv * dx - ddu * dy) / d2;
+                    if (std::fabs(a) > 0.08 || std::fabs(b) > 0.08) continue;
+                    const double tx = obs[i].du - (a * obs[i].x - b * obs[i].y);
+                    const double ty = obs[i].dv - (b * obs[i].x + a * obs[i].y);
+                    evalCandidate(tx, ty, a, b, 0.0);
                 }
             }
 
             if (bestInliers >= 3) {
-                double sumU = 0.0, sumV = 0.0, sumW = 0.0;
-                for (const auto& o : obs) {
-                    const double e = std::hypot(o.du - bestX, o.dv - bestY);
-                    if (e <= kThresh) {
-                        const double w = 1.0 / (1.0 + (e / 0.25) * (e / 0.25));
-                        sumU += w * o.du;
-                        sumV += w * o.dv;
-                        sumW += w;
+                double tx = bestTx, ty = bestTy, a = bestA, b = bestB;
+                bool hasSim = false;
+                for (int irls = 0; irls < 3; ++irls) {
+                    const double gate = (irls == 0) ? kThresh : 0.65;
+                    double sumW = 0.0, sumWX = 0.0, sumWY = 0.0, sumWDu = 0.0, sumWDv = 0.0;
+                    int inlierCnt = 0;
+                    int quadMask = 0;
+                    for (const auto& o : obs) {
+                        const double predU = tx + a * o.x - b * o.y;
+                        const double predV = ty + b * o.x + a * o.y;
+                        const double e = std::hypot(o.du - predU, o.dv - predV);
+                        if (e <= gate) {
+                            const double w = 1.0 / (1.0 + (e / 0.25) * (e / 0.25));
+                            sumW += w;
+                            sumWX += w * o.x;
+                            sumWY += w * o.y;
+                            sumWDu += w * o.du;
+                            sumWDv += w * o.dv;
+                            if (e <= kThresh) {
+                                ++inlierCnt;
+                                quadMask |= ((o.x >= 0.0 ? 1 : 0) | (o.y >= 0.0 ? 2 : 0)) == 0 ? 1 :
+                                            ((o.x >= 0.0 ? 1 : 0) | (o.y >= 0.0 ? 2 : 0)) == 1 ? 2 :
+                                            ((o.x >= 0.0 ? 1 : 0) | (o.y >= 0.0 ? 2 : 0)) == 2 ? 4 : 8;
+                            }
+                        }
+                    }
+                    if (sumW <= 1e-6) break;
+                    const double xBar = sumWX / sumW;
+                    const double yBar = sumWY / sumW;
+                    const double duBar = sumWDu / sumW;
+                    const double dvBar = sumWDv / sumW;
+
+                    double spreadD = 0.0, numA = 0.0, numB = 0.0;
+                    for (const auto& o : obs) {
+                        const double predU = tx + a * o.x - b * o.y;
+                        const double predV = ty + b * o.x + a * o.y;
+                        const double e = std::hypot(o.du - predU, o.dv - predV);
+                        if (e <= gate) {
+                            const double w = 1.0 / (1.0 + (e / 0.25) * (e / 0.25));
+                            const double xc = o.x - xBar;
+                            const double yc = o.y - yBar;
+                            const double duc = o.du - duBar;
+                            const double dvc = o.dv - dvBar;
+                            spreadD += w * (xc * xc + yc * yc);
+                            numA += w * (xc * duc + yc * dvc);
+                            numB += w * (xc * dvc - yc * duc);
+                        }
+                    }
+                    const int quadCount = ((quadMask & 1) ? 1 : 0) + ((quadMask & 2) ? 1 : 0) +
+                                          ((quadMask & 4) ? 1 : 0) + ((quadMask & 8) ? 1 : 0);
+                    if (inlierCnt >= 6 && spreadD >= 4000.0 && quadCount >= 3) {
+                        constexpr double kLambda = 180.0;
+                        a = std::min(0.06, std::max(-0.06, numA / (spreadD + kLambda)));
+                        b = std::min(0.05, std::max(-0.05, numB / (spreadD + kLambda)));
+                        tx = duBar - (a * xBar - b * yBar);
+                        ty = dvBar - (b * xBar + a * yBar);
+                        hasSim = true;
+                    } else {
+                        a = 0.0;
+                        b = 0.0;
+                        tx = duBar;
+                        ty = dvBar;
+                        hasSim = false;
                     }
                 }
-                if (sumW > 1e-6) {
-                    const double atten = (estOmega > 0.65) ? std::max(0.0, (1.35 - estOmega) / 0.70) : 1.0;
-                    deltas_[frameIndex] = {(sumU / sumW) * atten, (sumV / sumW) * atten, 1.0};
-                }
+                deltas_[frameIndex] = {tx * atten, ty * atten, 1.0, a * atten, b * atten, hasSim};
             }
         }
     }
 
+    prevRaw_ = scratchDown_;
     prevRect_ = scratchDown_;
     prevMask_.assign(static_cast<size_t>(rectW_ * rectH_), 1);
     hasPrev_ = true;
@@ -428,75 +650,178 @@ Translational2DResult TranslationalStabilizer2D::finalize(double nominalFps) con
 
     const double scaleToFullX = static_cast<double>(profile_.inWidth) / static_cast<double>(rectW_);
     const double scaleToFullY = static_cast<double>(profile_.inHeight) / static_cast<double>(rectH_);
-    const double dt = (nominalFps > 1.0) ? (1.0 / nominalFps) : (1.0 / 30.0);
+    const double fs = (nominalFps > 1.0) ? nominalFps : 30.0;
+    const double dt = 1.0 / fs;
+    const double fx = (profile_.fx > 50.0) ? profile_.fx : 1815.0;
+    const double fy = (profile_.fy > 50.0) ? profile_.fy : 1815.0;
 
     std::vector<double> posX(n, 0.0);
     std::vector<double> posY(n, 0.0);
+    std::vector<double> logScale(n, 0.0);
+    std::vector<double> cumRoll(n, 0.0);
     size_t validCount = 0;
 
     for (size_t i = 1; i < n; ++i) {
         if (deltas_[i].confidence > 0.5) {
-            posX[i] = posX[i - 1] + deltas_[i].dx160 * scaleToFullX;
-            posY[i] = posY[i - 1] + deltas_[i].dy160 * scaleToFullY;
+            const double dxFull = deltas_[i].dx160 * scaleToFullX;
+            const double dyFull = deltas_[i].dy160 * scaleToFullY;
+            if (i - 1 < smoothQuats_.size() && i - 1 < rawQuats_.size()) {
+                const Quat qSFromR = (smoothQuats_[i - 1].conjugate() * rawQuats_[i - 1]).normalized();
+                const Vec3 raySm = qSFromR.rotateVector(Vec3(dxFull / fx, dyFull / fy, 0.0));
+                posX[i] = posX[i - 1] + raySm.x * fx;
+                posY[i] = posY[i - 1] + raySm.y * fy;
+            } else {
+                posX[i] = posX[i - 1] + dxFull;
+                posY[i] = posY[i - 1] + dyFull;
+            }
+            logScale[i] = logScale[i - 1] + std::log(std::max(0.85, 1.0 + deltas_[i].ds));
+            cumRoll[i] = cumRoll[i - 1] + deltas_[i].dtheta;
             ++validCount;
         } else {
             const double decay = std::exp(-dt / 0.35);
             posX[i] = posX[i - 1] * decay;
             posY[i] = posY[i - 1] * decay;
+            logScale[i] = logScale[i - 1] * decay;
+            cumRoll[i] = cumRoll[i - 1] * decay;
         }
     }
 
-    auto zeroPhaseLPF = [&](const std::vector<double>& in, double tau) -> std::vector<double> {
-        const double alpha = std::exp(-dt / std::max(tau, 1e-4));
-        std::vector<double> fwd(n, in[0]);
-        for (size_t i = 1; i < n; ++i) {
-            fwd[i] = alpha * fwd[i - 1] + (1.0 - alpha) * in[i];
+    auto zeroPhaseButterworthLPF = [&](const std::vector<double>& in, double fc) -> std::vector<double> {
+        const size_t len = in.size();
+        if (len < 4) return in;
+        const size_t pad = std::min<size_t>(
+            len - 1,
+            static_cast<size_t>(std::max(4, static_cast<int>(std::round(1.5 * fs))))
+        );
+        std::vector<double> padded(len + 2 * pad);
+        for (size_t k = 0; k < pad; ++k) {
+            padded[k] = in[pad - k];
         }
-        std::vector<double> bwd = fwd;
-        for (size_t i = n - 1; i > 0; --i) {
-            const size_t idx = i - 1;
-            bwd[idx] = alpha * bwd[idx + 1] + (1.0 - alpha) * fwd[idx];
+        for (size_t k = 0; k < len; ++k) {
+            padded[pad + k] = in[k];
         }
-        return bwd;
+        for (size_t k = 0; k < pad; ++k) {
+            padded[pad + len + k] = in[len - 2 - k];
+        }
+
+        const double fcSafe = std::min(fc, fs * 0.42);
+        const double k = std::tan(kPi * fcSafe / fs);
+        const double k2 = k * k;
+        const double norm = 1.0 / (1.0 + std::sqrt(2.0) * k + k2);
+        const double b0 = k2 * norm;
+        const double b1 = 2.0 * b0;
+        const double b2 = b0;
+        const double a1 = 2.0 * (k2 - 1.0) * norm;
+        const double a2 = (1.0 - std::sqrt(2.0) * k + k2) * norm;
+
+        auto biquad = [&](const std::vector<double>& x) {
+            const size_t m = x.size();
+            std::vector<double> y(m, x[0]);
+            double x1 = x[0], x2 = x[0], y1 = x[0], y2 = x[0];
+            for (size_t idx = 0; idx < m; ++idx) {
+                const double xi = x[idx];
+                const double yi = b0 * xi + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+                y[idx] = yi;
+                x2 = x1; x1 = xi;
+                y2 = y1; y1 = yi;
+            }
+            return y;
+        };
+
+        std::vector<double> fwd = biquad(padded);
+        std::reverse(fwd.begin(), fwd.end());
+        std::vector<double> bwd = biquad(fwd);
+        std::reverse(bwd.begin(), bwd.end());
+
+        std::vector<double> out(len);
+        for (size_t idx = 0; idx < len; ++idx) {
+            out[idx] = std::isfinite(bwd[pad + idx]) ? bwd[pad + idx] : in[idx];
+        }
+        return out;
     };
 
-    const std::vector<double> lpX = zeroPhaseLPF(posX, 0.012);
-    const std::vector<double> lpY = zeroPhaseLPF(posY, 0.012);
-    const std::vector<double> baseDriftX = zeroPhaseLPF(posX, 0.160);
-    const std::vector<double> baseDriftY = zeroPhaseLPF(posY, 0.160);
+    const double fcHighXY = std::min(8.5, 0.38 * fs);
+    const std::vector<double> lpX = zeroPhaseButterworthLPF(posX, fcHighXY);
+    const std::vector<double> lpY = zeroPhaseButterworthLPF(posY, fcHighXY);
+    const std::vector<double> baseDriftX = zeroPhaseButterworthLPF(posX, 0.55);
+    const std::vector<double> baseDriftY = zeroPhaseButterworthLPF(posY, 0.55);
+
+    const double fcHighSR = std::min(7.0, 0.35 * fs);
+    const std::vector<double> lpS = zeroPhaseButterworthLPF(logScale, fcHighSR);
+    const std::vector<double> baseS = zeroPhaseButterworthLPF(logScale, 0.75);
+    const std::vector<double> lpR = zeroPhaseButterworthLPF(cumRoll, fcHighSR);
+    const std::vector<double> baseR = zeroPhaseButterworthLPF(cumRoll, 1.20);
+
+    const double zBudget = std::min(1.0, std::max(0.20, (maxZoomCap_ - 1.15) / 0.80));
+    double maxShiftX = (0.018 + 0.028 * zBudget) * (0.5 * static_cast<double>(profile_.inWidth));
+    double maxShiftY = (0.032 + 0.045 * zBudget) * (0.5 * static_cast<double>(profile_.inHeight));
+    if (profile_.isOpenGate4x3 && profile_.inHeight > profile_.outHeight && profile_.outHeight > 0) {
+        maxShiftY += 0.30 * 0.5 * static_cast<double>(profile_.inHeight - profile_.outHeight);
+    }
+    maxShiftX = std::min(maxShiftX, 0.065 * static_cast<double>(profile_.inWidth));
+    maxShiftY = std::min(maxShiftY, 0.085 * static_cast<double>(profile_.inHeight));
 
     res.shiftXBase.resize(n, 0.0);
     res.shiftYBase.resize(n, 0.0);
-    double maxAmp = 0.0, sumSq = 0.0;
-    for (size_t i = 0; i < n; ++i) {
-        double sx = lpX[i] - baseDriftX[i];
-        double sy = lpY[i] - baseDriftY[i];
+    res.scaleMult.resize(n, 1.0);
+    res.resRollRad.resize(n, 0.0);
 
-        const double mag = std::hypot(sx, sy);
+    double maxAmp = 0.0, sumSq = 0.0;
+    double maxScalePct = 0.0, maxRollDeg = 0.0;
+
+    for (size_t i = 0; i < n; ++i) {
+        double sxSm = lpX[i] - baseDriftX[i];
+        double sySm = lpY[i] - baseDriftY[i];
+
+        const double mag = std::hypot(sxSm, sySm);
         if (mag < 0.25) {
-            sx = 0.0;
-            sy = 0.0;
+            sxSm = 0.0;
+            sySm = 0.0;
         } else {
-            constexpr double kMaxClamp = 14.0;
-            if (mag > kMaxClamp) {
-                const double sc = kMaxClamp / mag;
-                sx *= sc;
-                sy *= sc;
+            const double normR = std::hypot(sxSm / std::max(1.0, maxShiftX), sySm / std::max(1.0, maxShiftY));
+            if (normR > 1e-6) {
+                const double scaleLim = std::tanh(normR) / normR;
+                sxSm *= scaleLim;
+                sySm *= scaleLim;
             }
         }
 
-        sx *= strength_;
-        sy *= strength_;
+        sxSm *= strength_;
+        sySm *= strength_;
 
-        res.shiftXBase[i] = sx;
-        res.shiftYBase[i] = sy;
-        const double amp = std::hypot(sx, sy);
+        if (i < rawQuats_.size() && i < smoothQuats_.size() && (std::fabs(sxSm) > 1e-9 || std::fabs(sySm) > 1e-9)) {
+            const Quat qRFromS = (rawQuats_[i].conjugate() * smoothQuats_[i]).normalized();
+            const Vec3 rayRaw = qRFromS.rotateVector(Vec3(sxSm / fx, sySm / fy, 0.0));
+            res.shiftXBase[i] = rayRaw.x * fx;
+            res.shiftYBase[i] = rayRaw.y * fy;
+        } else {
+            res.shiftXBase[i] = sxSm;
+            res.shiftYBase[i] = sySm;
+        }
+
+        const double amp = std::hypot(res.shiftXBase[i], res.shiftYBase[i]);
         maxAmp = std::max(maxAmp, amp);
         sumSq += amp * amp;
+
+        double sHP = lpS[i] - baseS[i];
+        if (std::fabs(sHP) < 0.0015) sHP = 0.0;
+        const double maxLogS = 0.045 * strength_;
+        const double sLim = (maxLogS > 1e-6) ? (maxLogS * std::tanh(sHP / maxLogS)) : 0.0;
+        res.scaleMult[i] = std::exp(-sLim);
+        maxScalePct = std::max(maxScalePct, std::fabs(res.scaleMult[i] - 1.0) * 100.0);
+
+        double rHP = lpR[i] - baseR[i];
+        if (std::fabs(rHP) < 0.0005) rHP = 0.0;
+        const double maxRoll = 0.01134 * strength_;
+        const double rLim = (maxRoll > 1e-6) ? (maxRoll * std::tanh(rHP / maxRoll)) : 0.0;
+        res.resRollRad[i] = rLim;
+        maxRollDeg = std::max(maxRollDeg, std::fabs(rLim) * 180.0 / kPi);
     }
 
     res.maxShiftPx = maxAmp;
     res.rmsShiftPx = std::sqrt(sumSq / static_cast<double>(n));
+    res.maxScalePct = maxScalePct;
+    res.maxResRollDeg = maxRollDeg;
     res.validFrameCount = validCount;
     res.valid = (validCount > 0);
     return res;

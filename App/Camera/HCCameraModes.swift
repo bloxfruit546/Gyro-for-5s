@@ -89,22 +89,22 @@ enum HCActionPreset: Int, CaseIterable {
         params.enableClosedLoopRefiner = true
         switch self {
         case .smoothDaily:
-            params.smoothness = 0.78
-            params.pitchSmoothness = 0.78
-            params.yawSmoothness = 0.80
-            params.rollSmoothness = 0.85
+            params.smoothness = 0.80
+            params.pitchSmoothness = 0.80
+            params.yawSmoothness = 0.82
+            params.rollSmoothness = 0.88
             params.velocityDamping = 1.05
-            params.maxZoomCap = 1.36
+            params.maxZoomCap = 1.38
             params.motoMode = false
             params.enableTranslational2D = true
             params.fixedCropZoom = false
         case .actionPro:
-            params.smoothness = 0.85
-            params.pitchSmoothness = 0.80
-            params.yawSmoothness = 0.88
-            params.rollSmoothness = 0.88
-            params.velocityDamping = 1.15
-            params.maxZoomCap = 1.44
+            params.smoothness = 0.89
+            params.pitchSmoothness = 0.88
+            params.yawSmoothness = 0.90
+            params.rollSmoothness = 0.94
+            params.velocityDamping = 1.05
+            params.maxZoomCap = 1.58
             params.motoMode = false
             params.enableTranslational2D = true
             params.fixedCropZoom = false
@@ -124,16 +124,16 @@ enum HCActionPreset: Int, CaseIterable {
             params.yawSmoothness = 0.92
             params.rollSmoothness = 0.96
             params.velocityDamping = 0.85
-            params.maxZoomCap = 1.52
+            params.maxZoomCap = 1.56
             params.motoMode = false
             params.enableTranslational2D = true
             params.fixedCropZoom = false
         case .ultraGimbal:
-            params.smoothness = 0.91
-            params.pitchSmoothness = 0.90
-            params.yawSmoothness = 0.90
-            params.rollSmoothness = 0.95
-            params.velocityDamping = 1.0
+            params.smoothness = 0.93
+            params.pitchSmoothness = 0.93
+            params.yawSmoothness = 0.92
+            params.rollSmoothness = 0.97
+            params.velocityDamping = 0.95
             params.maxZoomCap = 1.95
             params.motoMode = false
             params.enableTranslational2D = true

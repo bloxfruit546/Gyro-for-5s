@@ -64,7 +64,7 @@ final class HCPreviewPlayerViewController: UIViewController {
         take: HCRecordedTake?,
         photoPreview: UIImage? = nil,
         horizonMode: HCHorizonLockModeObjC,
-        preset: HCActionPreset = .smoothDaily
+        preset: HCActionPreset = .actionPro
     ) {
         self.currentTake = take
         self.photoPreview = photoPreview
@@ -198,7 +198,7 @@ final class HCPreviewPlayerViewController: UIViewController {
         footstep2DSwitch.isOn = true
         slomoQuarterSwitch.isOn = true
         togglesRow.addArrangedSubview(makeSwitchChip(title: "Fixed Crop", toggle: fixedCropSwitch))
-        togglesRow.addArrangedSubview(makeSwitchChip(title: "Khử nảy 2D", toggle: footstep2DSwitch))
+        togglesRow.addArrangedSubview(makeSwitchChip(title: "6-Axis EIS", toggle: footstep2DSwitch))
         togglesRow.addArrangedSubview(makeSwitchChip(title: "0.25x SloMo", toggle: slomoQuarterSwitch))
         controlsStack.addArrangedSubview(togglesRow)
 

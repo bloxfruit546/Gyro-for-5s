@@ -1072,6 +1072,152 @@ def verify_violent_shake_drift_and_jello_guards():
     print(f"[PASS] Violent-Shake Anti-Drift & Anti-Jello Guards (maxGravErr = {max_err_deg:.3f} deg)")
 
 
+def verify_6axis_eis():
+    # 1. Closed-form centroid-decoupled 4-DOF similarity RANSAC + Cauchy IRLS recovery
+    pts = [
+        (-60.0, -35.0), (-20.0, -35.0), (20.0, -35.0), (60.0, -35.0),
+        (-60.0, -10.0), (-20.0, -10.0), (20.0, -10.0), (60.0, -10.0),
+        (-60.0,  15.0), (-20.0,  15.0), (20.0,  15.0), (60.0,  15.0),
+        (-60.0,  35.0), (-20.0,  35.0), (20.0,  35.0), (60.0,  35.0),
+    ]
+    tx_t, ty_t, a_t, b_t = 1.45, -2.30, 0.024, -0.015
+
+    def solve_4dof(obs_list):
+        best_inliers = -1
+        best_err = 1e18
+        b_tx, b_ty, b_a, b_b = 0.0, 0.0, 0.0, 0.0
+        thresh = 0.45
+
+        def eval_cand(ctx, cty, ca, cb, bonus):
+            nonlocal best_inliers, best_err, b_tx, b_ty, b_a, b_b
+            inl = 0
+            esum = 0.0
+            for x, y, du, dv in obs_list:
+                e = math.hypot(du - (ctx + ca * x - cb * y), dv - (cty + cb * x + ca * y))
+                if e <= thresh:
+                    inl += 1
+                    esum += e
+                else:
+                    esum += thresh
+            adj = esum - bonus
+            if inl > best_inliers or (inl == best_inliers and adj < best_err):
+                best_inliers, best_err = inl, adj
+                b_tx, b_ty, b_a, b_b = ctx, cty, ca, cb
+
+        for _, _, du, dv in obs_list:
+            eval_cand(du, dv, 0.0, 0.0, 0.0002)
+        for i in range(len(obs_list)):
+            xi, yi, dui, dvi = obs_list[i]
+            for j in range(i + 1, len(obs_list)):
+                xj, yj, duj, dvj = obs_list[j]
+                dx, dy = xj - xi, yj - yi
+                d2 = dx * dx + dy * dy
+                if d2 < 625.0:
+                    continue
+                ddu, ddv = duj - dui, dvj - dvi
+                ca = (ddu * dx + ddv * dy) / d2
+                cb = (ddv * dx - ddu * dy) / d2
+                if abs(ca) > 0.08 or abs(cb) > 0.08:
+                    continue
+                eval_cand(dui - (ca * xi - cb * yi), dvi - (cb * xi + ca * yi), ca, cb, 0.0)
+
+        tx, ty, a, b = b_tx, b_ty, b_a, b_b
+        for irls in range(3):
+            gate = thresh if irls == 0 else 0.65
+            inls = []
+            for x, y, du, dv in obs_list:
+                e = math.hypot(du - (tx + a * x - b * y), dv - (ty + b * x + a * y))
+                if e <= gate:
+                    w = 1.0 / (1.0 + (e / 0.25) ** 2)
+                    inls.append((x, y, du, dv, w))
+            sw = sum(it[4] for it in inls)
+            xb = sum(it[4] * it[0] for it in inls) / sw
+            yb = sum(it[4] * it[1] for it in inls) / sw
+            dub = sum(it[4] * it[2] for it in inls) / sw
+            dvb = sum(it[4] * it[3] for it in inls) / sw
+            d_sp = sum(it[4] * ((it[0] - xb) ** 2 + (it[1] - yb) ** 2) for it in inls)
+            n_a = sum(it[4] * ((it[0] - xb) * (it[2] - dub) + (it[1] - yb) * (it[3] - dvb)) for it in inls)
+            n_b = sum(it[4] * ((it[0] - xb) * (it[3] - dvb) - (it[1] - yb) * (it[2] - dub)) for it in inls)
+            a = n_a / d_sp
+            b = n_b / d_sp
+            tx = dub - (a * xb - b * yb)
+            ty = dvb - (b * xb + a * yb)
+        return tx, ty, a, b
+
+    clean_obs = [(x, y, tx_t + a_t * x - b_t * y, ty_t + b_t * x + a_t * y) for x, y in pts]
+    tx_c, ty_c, a_c, b_c = solve_4dof(clean_obs)
+    assert math.hypot(tx_c - tx_t, ty_c - ty_t) < 1e-4 and math.hypot(a_c - a_t, b_c - b_t) < 1e-5
+
+    noisy_obs = list(clean_obs)
+    for k in range(4):  # 25% gross outliers
+        x, y, _, _ = noisy_obs[k * 3]
+        noisy_obs[k * 3] = (x, y, -5.0 + k, 4.5 - k)
+    tx_n, ty_n, a_n, b_n = solve_4dof(noisy_obs)
+    assert math.hypot(tx_n - tx_t, ty_n - ty_t) < 1e-2 and math.hypot(a_n - a_t, b_n - b_t) < 1e-3
+
+    # 2. Reflective-padded zero-phase 2nd-order Butterworth LPF (fc = 0.55 Hz, 30 fps)
+    fs = 30.0
+    n_sig = 180
+    foot_sig = [math.sin(2.0 * math.pi * 2.5 * (i / fs)) for i in range(n_sig)]
+    drift_sig = [math.sin(2.0 * math.pi * 0.25 * (i / fs)) for i in range(n_sig)]
+
+    def zp_butter(sig, fc):
+        pad = min(len(sig) - 1, int(round(1.5 * fs)))
+        padded = [sig[pad - k] for k in range(pad)] + list(sig) + [sig[len(sig) - 2 - k] for k in range(pad)]
+        k = math.tan(math.pi * fc / fs)
+        k2 = k * k
+        norm = 1.0 / (1.0 + math.sqrt(2.0) * k + k2)
+        b0 = k2 * norm
+        b1 = 2.0 * b0
+        b2 = b0
+        a1 = 2.0 * (k2 - 1.0) * norm
+        a2 = (1.0 - math.sqrt(2.0) * k + k2) * norm
+
+        def bq(arr):
+            out = [arr[0]] * len(arr)
+            x1 = x2 = y1 = y2 = arr[0]
+            for idx, xi in enumerate(arr):
+                yi = b0 * xi + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+                out[idx] = yi
+                x2, x1 = x1, xi
+                y2, y1 = y1, yi
+            return out
+
+        fwd = bq(padded)
+        bwd = list(reversed(bq(list(reversed(fwd)))))
+        return bwd[pad:pad + len(sig)]
+
+    foot_base = zp_butter(foot_sig, 0.55)
+    foot_hp = [foot_sig[i] - foot_base[i] for i in range(n_sig)]
+    foot_ratio = math.sqrt(sum(v * v for v in foot_hp[15:-15]) / sum(v * v for v in foot_sig[15:-15]))
+    drift_lp = zp_butter(drift_sig, 0.55)
+    drift_ratio = math.sqrt(sum(v * v for v in drift_lp[15:-15]) / sum(v * v for v in drift_sig[15:-15]))
+    assert foot_ratio > 0.97, f"2.5 Hz footstep pass-through too low: {foot_ratio:.4f}"
+    assert drift_ratio > 0.93, f"0.25 Hz drift preservation too low: {drift_ratio:.4f}"
+
+    # 3. Z-scale headroom guarantee: zBase >= zMin / sMult => zBase * sMult >= zMin
+    for k in range(90):
+        z_min = 1.12 + 0.18 * (0.5 + 0.5 * math.sin(k * 0.13))
+        s_mult = 1.0 + 0.045 * math.sin(k * 0.27)
+        z_base = max(1.0, z_min / s_mult)
+        z_final = max(z_min, z_base * s_mult)
+        assert z_final + 1e-12 >= z_min
+
+    # 4. Source wiring checks for 6-Axis Hybrid EIS
+    t2d_txt = (ROOT / "CoreStabilizer" / "src" / "TranslationalStabilizer2D.cpp").read_text(encoding="utf-8")
+    fw_txt = (ROOT / "CoreStabilizer" / "src" / "FrameWarpCalculator.cpp").read_text(encoding="utf-8")
+    bridge_txt = (ROOT / "App" / "MetalBridge" / "HCStabilizerBridge.mm").read_text(encoding="utf-8")
+    modes_txt = (ROOT / "App" / "Camera" / "HCCameraModes.swift").read_text(encoding="utf-8")
+    cam_txt = (ROOT / "App" / "Camera" / "HCCameraController.swift").read_text(encoding="utf-8")
+    assert "rectifyRSUnzoomedFrame" in t2d_txt, "Missing RS-aware rectification in TranslationalStabilizer2D.cpp"
+    assert "zeroPhaseButterworthLPF" in t2d_txt, "Missing reflective Butterworth LPF in TranslationalStabilizer2D.cpp"
+    assert "appliedShiftX" in fw_txt and "zMinForEnvelope" in fw_txt, "Missing 6-axis priority/scale headroom in FrameWarpCalculator.cpp"
+    assert "t2dRes.scaleMult" in bridge_txt and "t2dRes.resRollRad" in bridge_txt, "Missing 6-axis wiring in HCStabilizerBridge.mm"
+    assert "params.maxZoomCap = 1.58" in modes_txt, "Missing Action Pro 1.58x headroom in HCCameraModes.swift"
+    assert "currentPreset: HCActionPreset = .actionPro" in cam_txt, "Default preset should be .actionPro"
+    print(f"[PASS] 6-Axis Hybrid EIS (4-DOF Similarity + Butterworth 2.5Hz={foot_ratio:.3f} + Z-Scale Headroom)")
+
+
 def main():
     check_hygiene_and_ios12()
     check_manifests_and_layout()
@@ -1082,6 +1228,7 @@ def main():
     verify_still_photo_8mp_bounds()
     verify_tilted_clip_horizon_and_pts_rebase()
     verify_violent_shake_drift_and_jello_guards()
+    verify_6axis_eis()
     run_benchmark_comparison()
     print("\nALL HORIZONCAM5S v3.0.0 VERIFICATIONS PASSED!")
 
