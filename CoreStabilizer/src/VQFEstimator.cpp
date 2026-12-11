@@ -525,19 +525,63 @@ std::vector<VQFImuState> VQFEstimator::solveOfflineBatch(
         }
 
         // 3. Linear (un-normalized inside loop) Zero-Phase Weighted LPF in R^3
-        const double tauG = isMoto ? 12.0 : 2.0;
-        std::vector<Vec3> gFwd(nA, gHuber);
-        for (size_t k = 1; k < nA; ++k) {
-            const double dtA = std::min(0.15, std::max(1e-4, aTs[k] - aTs[k - 1]));
-            const double alpha = std::exp(-dtA * wAcc[k] / tauG);
-            gFwd[k] = gFwd[k - 1] * alpha + aRawI[k] * (1.0 - alpha);
-        }
-        gSmooth = gFwd;
-        for (size_t k = nA - 1; k > 0; --k) {
-            const size_t idx = k - 1;
-            const double dtA = std::min(0.15, std::max(1e-4, aTs[k] - aTs[idx]));
-            const double alpha = std::exp(-dtA * wAcc[idx] / tauG);
-            gSmooth[idx] = gSmooth[idx + 1] * alpha + gFwd[idx] * (1.0 - alpha);
+        auto computeHannMean = [&](const std::vector<Vec3>& arr, size_t sIdx, size_t eIdx) -> Vec3 {
+            if (eIdx <= sIdx) return gHuber;
+            const size_t m = eIdx - sIdx;
+            if (m == 1) return arr[sIdx];
+            Vec3 acc(0.0, 0.0, 0.0);
+            double wSum = 0.0;
+            for (size_t j = 0; j < m; ++j) {
+                const double hw = 0.5 * (1.0 - std::cos(2.0 * kPi * static_cast<double>(j) / static_cast<double>(m - 1)));
+                acc = acc + arr[sIdx + j] * hw;
+                wSum += hw;
+            }
+            return (wSum > 1e-12) ? (acc * (1.0 / wSum)) : gHuber;
+        };
+
+        if (isMoto) {
+            const double tauG = 12.0;
+            std::vector<Vec3> gFwd(nA, gHuber);
+            for (size_t k = 1; k < nA; ++k) {
+                const double dtA = std::min(0.15, std::max(1e-4, aTs[k] - aTs[k - 1]));
+                const double alpha = std::exp(-dtA * wAcc[k] / tauG);
+                gFwd[k] = gFwd[k - 1] * alpha + aRawI[k] * (1.0 - alpha);
+            }
+            gSmooth = gFwd;
+            for (size_t k = nA - 1; k > 0; --k) {
+                const size_t idx = k - 1;
+                const double dtA = std::min(0.15, std::max(1e-4, aTs[k] - aTs[idx]));
+                const double alpha = std::exp(-dtA * wAcc[idx] / tauG);
+                gSmooth[idx] = gSmooth[idx + 1] * alpha + gFwd[idx] * (1.0 - alpha);
+            }
+        } else {
+            const double dtAvgA = (nA > 1) ? std::max(1e-4, (aTs.back() - aTs.front()) / static_cast<double>(nA - 1)) : 0.01;
+            const size_t winB = std::min(nA, std::max<size_t>(10, static_cast<size_t>(std::round(2.0 / dtAvgA))));
+            const Vec3 m0 = computeHannMean(aRawI, 0, winB);
+            const Vec3 m1 = computeHannMean(aRawI, nA - winB, nA);
+            const double tauG = 1.2;
+            std::vector<Vec3> cur = aRawI;
+            for (int pass = 0; pass < 2; ++pass) {
+                std::vector<Vec3> gFwd(nA, m0);
+                for (size_t k = 0; k < nA; ++k) {
+                    const double dtA = (k > 0) ? std::min(0.15, std::max(1e-4, aTs[k] - aTs[k - 1])) : dtAvgA;
+                    const double w = (wAcc[k] >= 10.0) ? 4.0 : 1.0;
+                    const double alpha = std::exp(-dtA * w / tauG);
+                    const Vec3 prev = (k == 0) ? m0 : gFwd[k - 1];
+                    gFwd[k] = prev * alpha + cur[k] * (1.0 - alpha);
+                }
+                std::vector<Vec3> gBwd(nA, m1);
+                for (size_t k = nA; k > 0; --k) {
+                    const size_t idx = k - 1;
+                    const double dtA = (idx + 1 < nA) ? std::min(0.15, std::max(1e-4, aTs[idx + 1] - aTs[idx])) : dtAvgA;
+                    const double w = (wAcc[idx] >= 10.0) ? 4.0 : 1.0;
+                    const double alpha = std::exp(-dtA * w / tauG);
+                    const Vec3 nxt = (idx + 1 >= nA) ? m1 : gBwd[idx + 1];
+                    gBwd[idx] = nxt * alpha + gFwd[idx] * (1.0 - alpha);
+                }
+                cur = std::move(gBwd);
+            }
+            gSmooth = std::move(cur);
         }
         for (size_t k = 0; k < nA; ++k) {
             gSmooth[k] = (gSmooth[k].normSquared() > 0.0225) ? gSmooth[k].normalized() : gHuber;
@@ -546,62 +590,89 @@ std::vector<VQFImuState> VQFEstimator::solveOfflineBatch(
 
     estimateGravityInertial();
 
-    // 2B. Offline Gravity-Coupled Gyro Bias Recovery (delta_b) from dg_I/dt = (R_gyro * delta_b) x g_I
+    // 2B. Offline 2-Iteration Hann-Windowed Integral Gauss-Newton Gyro Bias Recovery (delta_b)
     const double aSpan = aTs.back() - aTs.front();
     if (!config.biasAlreadyRefined && !isMoto && nA >= 80 && aSpan >= 2.0) {
-        const double trim = (aSpan >= 3.0) ? 0.25 : 0.0;
-        const double tStart = aTs.front() + trim;
-        const double tEnd = aTs.back() - trim;
-
-        double ATA[3][3] = {};
-        double ATy[3] = {};
-        double wSumTotal = 0.0;
-        size_t k0 = 0;
-        while (k0 < nA && aTs[k0] < tStart) ++k0;
-
-        double nextSampleT = (k0 < nA) ? aTs[k0] : tEnd;
-        size_t k1 = k0;
-        size_t gMidIdx = 0;
-        for (; k0 < nA && aTs[k0] <= tEnd - 0.30; ++k0) {
-            if (aTs[k0] < nextSampleT) continue;
-            nextSampleT = aTs[k0] + 0.15;
-
-            if (k1 < k0) k1 = k0;
-            while (k1 + 1 < nA && aTs[k1] < aTs[k0] + 0.50) {
-                ++k1;
+        auto computeHannBlock = [&](size_t sIdx, size_t eIdx) -> Vec3 {
+            const size_t m = eIdx - sIdx;
+            if (m <= 1) return aRawI[sIdx];
+            Vec3 acc(0.0, 0.0, 0.0);
+            double wSum = 0.0;
+            for (size_t j = 0; j < m; ++j) {
+                const double hw = 0.5 * (1.0 - std::cos(2.0 * kPi * static_cast<double>(j) / static_cast<double>(m - 1)));
+                acc = acc + aRawI[sIdx + j] * hw;
+                wSum += hw;
             }
-            if (aTs[k1] > tEnd) break;
-            const double dtPair = aTs[k1] - aTs[k0];
-            if (dtPair < 0.25 || dtPair > 1.2) continue;
+            return (wSum > 1e-12 && acc.normSquared() > 1e-10) ? acc.normalized() : Vec3(0.0, 1.0, 0.0);
+        };
 
-            const size_t kMid = (k0 + k1) / 2;
-            while (gMidIdx + 1 < nG && std::fabs(gTs[gMidIdx + 1] - aTs[kMid]) <= std::fabs(gTs[gMidIdx] - aTs[kMid])) {
-                ++gMidIdx;
+        bool biasUpdated = false;
+        const double dtAvg = aSpan / static_cast<double>(nA - 1);
+        const size_t win = std::min(nA, std::max<size_t>(20, static_cast<size_t>(std::round(1.5 / std::max(1e-4, dtAvg)))));
+        const size_t step = std::max<size_t>(10, win / 3);
+
+        for (int bIter = 0; bIter < 2; ++bIter) {
+            struct HannBlock {
+                double tMid;
+                size_t idxMid;
+                Vec3 gUnit;
+            };
+            std::vector<HannBlock> blocks;
+            for (size_t s = 0; s + win <= nA; s += step) {
+                const size_t e = s + win;
+                const size_t idxMid = (s + e) / 2;
+                const double tMid = 0.5 * (aTs[s] + aTs[e - 1]);
+                blocks.push_back({tMid, idxMid, computeHannBlock(s, e)});
             }
+            if (blocks.size() < 2) break;
 
-            const Vec3 y = (gSmooth[k1] - gSmooth[k0]) * (1.0 / dtPair);
-            double R[9];
-            qGyro[gMidIdx].toRotationMatrix(R);
-            const Vec3& gM = gSmooth[kMid];
+            const size_t gap = std::max<size_t>(1, std::min<size_t>(blocks.size() - 1, 5));
+            double ATA[3][3] = {};
+            double ATy[3] = {};
+            size_t pairCount = 0;
 
-            Vec3 cols[3];
-            for (int c = 0; c < 3; ++c) {
-                const Vec3 rCol(R[c], R[3 + c], R[6 + c]);
-                cols[c] = rCol.cross(gM);
-            }
+            for (size_t bi = 0; bi + gap < blocks.size(); ++bi) {
+                const auto& b0 = blocks[bi];
+                const auto& b1 = blocks[bi + gap];
+                const double dtSpan = b1.tMid - b0.tMid;
+                if (dtSpan <= 1e-4 || b1.idxMid <= b0.idxMid) continue;
 
-            const double pairW = std::min(1.0, 0.5 * (wAcc[k0] + wAcc[k1]));
-            wSumTotal += pairW;
-            for (int r = 0; r < 3; ++r) {
-                ATy[r] += pairW * cols[r].dot(y);
-                for (int c = 0; c < 3; ++c) {
-                    ATA[r][c] += pairW * cols[r].dot(cols[c]);
+                const Vec3 y = b1.gUnit - b0.gUnit;
+                const size_t spanIdx = b1.idxMid - b0.idxMid;
+                const size_t stride = std::max<size_t>(1, spanIdx / 25);
+                const size_t numSamples = (spanIdx + stride - 1) / stride;
+                const double dtSub = dtSpan / static_cast<double>(std::max<size_t>(1, numSamples));
+
+                Vec3 Jcols[3] = {Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0)};
+                size_t gIdxK = 0;
+                for (size_t j = 0; j < numSamples; ++j) {
+                    const size_t k = std::min(b1.idxMid - 1, b0.idxMid + j * stride);
+                    const double u = (static_cast<double>(j) + 0.5) / static_cast<double>(numSamples);
+                    const Vec3 gmBlend = b0.gUnit * (1.0 - u) + b1.gUnit * u;
+                    const Vec3 gm = (gmBlend.normSquared() > 1e-8) ? gmBlend.normalized() : b0.gUnit;
+                    while (gIdxK + 1 < nG && std::fabs(gTs[gIdxK + 1] - aTs[k]) <= std::fabs(gTs[gIdxK] - aTs[k])) {
+                        ++gIdxK;
+                    }
+                    double R[9];
+                    qGyro[gIdxK].toRotationMatrix(R);
+                    for (int c = 0; c < 3; ++c) {
+                        const Vec3 rCol(R[c], R[3 + c], R[6 + c]);
+                        Jcols[c] = Jcols[c] + rCol.cross(gm) * dtSub;
+                    }
+                }
+
+                ++pairCount;
+                for (int r = 0; r < 3; ++r) {
+                    ATy[r] += Jcols[r].dot(y);
+                    for (int c = 0; c < 3; ++c) {
+                        ATA[r][c] += Jcols[r].dot(Jcols[c]);
+                    }
                 }
             }
-        }
+            if (pairCount == 0) break;
 
-        if (wSumTotal > 1.0) {
-            const double reg = std::max(0.05, 0.02 * wSumTotal);
+            const double trA = ATA[0][0] + ATA[1][1] + ATA[2][2];
+            const double reg = std::max(1e-2, 0.03 * trA / 3.0);
             for (int d = 0; d < 3; ++d) {
                 ATA[d][d] += reg;
             }
@@ -633,25 +704,42 @@ std::vector<VQFImuState> VQFEstimator::solveOfflineBatch(
                     for (int c = col; c < 4; ++c) M[r][c] -= f * M[col][c];
                 }
             }
-            if (okSolve) {
-                double sol[3] = {};
-                for (int r = 2; r >= 0; --r) {
-                    double s = M[r][3];
-                    for (int c = r + 1; c < 3; ++c) s -= M[r][c] * sol[c];
-                    sol[r] = s / M[r][r];
+            if (!okSolve) break;
+            double sol[3] = {};
+            for (int r = 2; r >= 0; --r) {
+                double s = M[r][3];
+                for (int c = r + 1; c < 3; ++c) s -= M[r][c] * sol[c];
+                sol[r] = s / M[r][r];
+            }
+            const Vec3 deltaB(
+                std::max(-0.08, std::min(0.08, sol[0])),
+                std::max(-0.08, std::min(0.08, sol[1])),
+                std::max(-0.08, std::min(0.08, sol[2]))
+            );
+            if (!std::isfinite(deltaB.x) || !std::isfinite(deltaB.y) || !std::isfinite(deltaB.z) ||
+                deltaB.norm() <= 0.0008) {
+                break;
+            }
+            effectiveBias = effectiveBias + deltaB;
+            biasUpdated = true;
+            integrateWithBias(effectiveBias);
+            size_t gIdxR = 0;
+            for (size_t k = 0; k < nA; ++k) {
+                while (gIdxR + 1 < nG && std::fabs(gTs[gIdxR + 1] - aTs[k]) <= std::fabs(gTs[gIdxR] - aTs[k])) {
+                    ++gIdxR;
                 }
-                const Vec3 deltaB(
-                    std::max(-0.08, std::min(0.08, sol[0])),
-                    std::max(-0.08, std::min(0.08, sol[1])),
-                    std::max(-0.08, std::min(0.08, sol[2]))
-                );
-                if (std::isfinite(deltaB.x) && std::isfinite(deltaB.y) && std::isfinite(deltaB.z) &&
-                    deltaB.norm() > 0.0015) {
-                    effectiveBias = effectiveBias + deltaB;
-                    integrateWithBias(effectiveBias);
-                    estimateGravityInertial();
+                const Vec3& a = accelCam[k];
+                const double aNorm = a.norm();
+                if (aNorm > 1e-4) {
+                    const Vec3 aClamped = (aNorm > 2.8) ? (a * (2.8 / aNorm)) : a;
+                    aRawI[k] = qGyro[gIdxR].rotateVector(aClamped);
+                } else {
+                    aRawI[k] = Vec3(0.0, 1.0, 0.0);
                 }
             }
+        }
+        if (biasUpdated) {
+            estimateGravityInertial();
         }
     }
 

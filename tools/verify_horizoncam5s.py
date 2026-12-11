@@ -915,22 +915,99 @@ def verify_violent_shake_drift_and_jello_guards():
         g_plus_a = (lin_w[0], 1.0 + lin_w[1], lin_w[2])
         acc_cam.append(q_rot(q_conj(q_true), g_plus_a))
 
-    def run_unnorm_vqf(bias):
+    def hann_mean(arr, s_idx, e_idx):
+        m = e_idx - s_idx
+        if m <= 1:
+            return arr[s_idx]
+        gx = gy = gz = ws = 0.0
+        for j in range(m):
+            hw = 0.5 * (1.0 - math.cos(2.0 * math.pi * j / (m - 1)))
+            v = arr[s_idx + j]
+            gx += hw * v[0]
+            gy += hw * v[1]
+            gz += hw * v[2]
+            ws += hw
+        return (gx / ws, gy / ws, gz / ws)
+
+    def run_qg_ar(bias):
         q_g = [(1.0, 0.0, 0.0, 0.0)] * n
         for i in range(1, n):
             w = (gyro_raw[i][0] - bias[0], gyro_raw[i][1] - bias[1], gyro_raw[i][2] - bias[2])
             q_g[i] = q_mul(q_g[i - 1], so3_exp((w[0] * dt, w[1] * dt, w[2] * dt)))
         a_raw_i = [q_rot(q_g[i], acc_cam[i]) for i in range(n)]
-        alpha = math.exp(-dt * 0.65 / 2.0)
-        gf = [a_raw_i[0]] * n
-        for i in range(1, n):
-            gf[i] = tuple(alpha * gf[i - 1][d] + (1.0 - alpha) * a_raw_i[i][d] for d in range(3))
-        gs = list(gf)
-        for i in range(n - 2, -1, -1):
-            gs[i] = tuple(alpha * gs[i + 1][d] + (1.0 - alpha) * gf[i][d] for d in range(3))
-        for i in range(n):
-            gs[i] = v_unit(gs[i])
-        return q_g, gs
+        return q_g, a_raw_i
+
+    # 2-Iteration Hann-Windowed Integral Gauss-Newton Bias Estimator + 2-pass critically-damped LPF (tau=1.2s)
+    est_b = [0.0, 0.0, 0.0]
+    q_g1, a_raw1 = run_qg_ar(est_b)
+    win = 300
+    step = 100
+    for _ in range(2):
+        blocks = []
+        for s in range(0, n - win + 1, step):
+            e = s + win
+            blocks.append((0.5 * (s + e - 1) * dt, (s + e) // 2, v_unit(hann_mean(a_raw1, s, e))))
+        ATA = [[0.0, 0.0, 0.0] for _ in range(3)]
+        ATy = [0.0, 0.0, 0.0]
+        gap = max(1, min(len(blocks) - 1, 5))
+        for bi in range(len(blocks) - gap):
+            t0, idx0, g0 = blocks[bi]
+            t1, idx1, g1 = blocks[bi + gap]
+            y = v_sub(g1, g0)
+            Jcols = [(0.0, 0.0, 0.0)] * 3
+            stride = max(1, (idx1 - idx0) // 25)
+            k_list = list(range(idx0, idx1, stride))
+            dt_sub = (t1 - t0) / max(1, len(k_list))
+            for j, k in enumerate(k_list):
+                u = (j + 0.5) / len(k_list)
+                gm = v_unit(v_add(v_mul(g0, 1.0 - u), v_mul(g1, u)))
+                qw, qx, qy, qz = q_g1[k]
+                R = (
+                    (1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy - qw * qz), 2.0 * (qx * qz + qw * qy)),
+                    (2.0 * (qx * qy + qw * qz), 1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz - qw * qx)),
+                    (2.0 * (qx * qz - qw * qy), 2.0 * (qy * qz + qw * qx), 1.0 - 2.0 * (qx * qx + qy * qy)),
+                )
+                for c in range(3):
+                    Jcols[c] = v_add(Jcols[c], v_mul(v_cross((R[0][c], R[1][c], R[2][c]), gm), dt_sub))
+            for r in range(3):
+                ATy[r] += v_dot(Jcols[r], y)
+                for c in range(3):
+                    ATA[r][c] += v_dot(Jcols[r], Jcols[c])
+        trA = ATA[0][0] + ATA[1][1] + ATA[2][2]
+        reg = max(1e-2, 0.03 * trA / 3.0)
+        for d in range(3):
+            ATA[d][d] += reg
+        M = [ATA[r][:] + [ATy[r]] for r in range(3)]
+        for col in range(3):
+            piv = max(range(col, 3), key=lambda r: abs(M[r][col]))
+            M[col], M[piv] = M[piv], M[col]
+            inv_p = 1.0 / M[col][col]
+            for r in range(col + 1, 3):
+                f = M[r][col] * inv_p
+                for c in range(col, 4):
+                    M[r][c] -= f * M[col][c]
+        sol = [0.0, 0.0, 0.0]
+        for r in range(2, -1, -1):
+            sol[r] = (M[r][3] - sum(M[r][c] * sol[c] for c in range(r + 1, 3))) / M[r][r]
+        est_b = [est_b[d] + max(-0.08, min(0.08, sol[d])) for d in range(3)]
+        q_g1, a_raw1 = run_qg_ar(est_b)
+
+    win_b = min(n, int(2.0 / dt))
+    m0 = hann_mean(a_raw1, 0, win_b)
+    m1 = hann_mean(a_raw1, n - win_b, n)
+    cur = list(a_raw1)
+    a_lpf = math.exp(-dt / 1.2)
+    for _ in range(2):
+        gf = [m0] * n
+        for k in range(n):
+            prev = m0 if k == 0 else gf[k - 1]
+            gf[k] = v_add(v_mul(prev, a_lpf), v_mul(cur[k], 1.0 - a_lpf))
+        gb = [m1] * n
+        for k in range(n - 1, -1, -1):
+            nxt = m1 if k == n - 1 else gb[k + 1]
+            gb[k] = v_add(v_mul(nxt, a_lpf), v_mul(gf[k], 1.0 - a_lpf))
+        cur = gb
+    gs1 = [v_unit(v) for v in cur]
 
     def q_from_two_vectors(u, v):
         u = v_unit(u)
@@ -947,51 +1024,11 @@ def verify_violent_shake_drift_and_jello_guards():
         c = v_cross(u, v)
         return q_norm((1.0 + d, c[0], c[1], c[2]))
 
-    q_g0, gs0 = run_unnorm_vqf((0.0, 0.0, 0.0))
-    # Run Step 2B: Offline Gravity-Coupled Gyro Bias Recovery (dg_I/dt = (R_gyro * delta_b) x g_I)
-    ATA = [[0.0, 0.0, 0.0] for _ in range(3)]
-    ATy = [0.0, 0.0, 0.0]
-    w_sum = 0.0
-    for k0 in range(50, n - 150, 30):
-        k1 = k0 + 100
-        dt_pair = (k1 - k0) * dt
-        y = v_mul(v_sub(gs0[k1], gs0[k0]), 1.0 / dt_pair)
-        k_mid = (k0 + k1) // 2
-        qm = q_g0[k_mid]
-        qw, qx, qy, qz = qm
-        R = (
-            (1.0 - 2.0*(qy*qy + qz*qz), 2.0*(qx*qy - qw*qz), 2.0*(qx*qz + qw*qy)),
-            (2.0*(qx*qy + qw*qz), 1.0 - 2.0*(qx*qx + qz*qz), 2.0*(qy*qz - qw*qx)),
-            (2.0*(qx*qz - qw*qy), 2.0*(qy*qz + qw*qx), 1.0 - 2.0*(qx*qx + qy*qy)),
-        )
-        gm = gs0[k_mid]
-        cols = [v_cross((R[0][c], R[1][c], R[2][c]), gm) for c in range(3)]
-        w_sum += 0.65
-        for r in range(3):
-            ATy[r] += 0.65 * v_dot(cols[r], y)
-            for c in range(3):
-                ATA[r][c] += 0.65 * v_dot(cols[r], cols[c])
-    reg = max(0.05, 0.02 * w_sum)
-    for d in range(3):
-        ATA[d][d] += reg
-    # Solve 3x3
-    M = [ATA[r][:] + [ATy[r]] for r in range(3)]
-    for col in range(3):
-        piv = max(range(col, 3), key=lambda r: abs(M[r][col]))
-        M[col], M[piv] = M[piv], M[col]
-        inv_p = 1.0 / M[col][col]
-        for r in range(col + 1, 3):
-            f = M[r][col] * inv_p
-            for c in range(col, 4):
-                M[r][c] -= f * M[col][c]
-    sol = [0.0, 0.0, 0.0]
-    for r in range(2, -1, -1):
-        sol[r] = (M[r][3] - sum(M[r][c] * sol[c] for c in range(r + 1, 3))) / M[r][r]
-    q_g1, gs1 = run_unnorm_vqf((sol[0], sol[1], sol[2]))
-
-    # Verify linear zero-phase un-normalized VQF + bias recovery + parallel transport tracks gravity tightly
+    # Verify 2-pass critically-damped Hann-padded VQF + bias recovery tracks gravity < 1.2 deg
     max_err_deg = 0.0
-    for i in range(50, n - 50):
+    start_errs = []
+    end_errs = []
+    for i in range(n):
         q_inc = q_from_two_vectors(gs1[i], (0.0, 1.0, 0.0))
         q_wc = q_mul(q_inc, q_g1[i])
         g_true_c = v_unit(q_rot(q_conj(q_trues[i]), (0.0, 1.0, 0.0)))
@@ -1000,7 +1037,13 @@ def verify_violent_shake_drift_and_jello_guards():
         err_deg = math.degrees(math.acos(dot_v))
         if err_deg > max_err_deg:
             max_err_deg = err_deg
-    assert max_err_deg < 2.2, f"Un-normalized VQF gravity error too high: {max_err_deg:.3f} deg"
+        if 100 <= i < 300:
+            start_errs.append(err_deg)
+        elif n - 300 <= i < n - 100:
+            end_errs.append(err_deg)
+    drift_deg = abs((sum(end_errs) / len(end_errs)) - (sum(start_errs) / len(start_errs)))
+    assert max_err_deg < 1.2, f"Un-normalized VQF gravity error too high: {max_err_deg:.3f} deg"
+    assert drift_deg < 0.6, f"Un-normalized VQF drift too high: {drift_deg:.3f} deg"
 
     # 2. Verify 6-iter RS fixed-point convergence under extreme 10 rad/s shake
     omega_extreme = 10.0
