@@ -15,6 +15,18 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
+inline double sampleBilinearU8(const uint8_t* img, int w, double x, double y) {
+    const int x0 = static_cast<int>(std::floor(x));
+    const int y0 = static_cast<int>(std::floor(y));
+    const double fx = x - x0;
+    const double fy = y - y0;
+    const uint8_t* r0 = img + y0 * w;
+    const uint8_t* r1 = img + (y0 + 1) * w;
+    const double v0 = r0[x0] * (1.0 - fx) + r0[x0 + 1] * fx;
+    const double v1 = r1[x0] * (1.0 - fx) + r1[x0 + 1] * fx;
+    return v0 * (1.0 - fy) + v1 * fy;
+}
+
 Quat sampleImuAt(const std::vector<VQFImuState>& states, double t) {
     if (states.empty()) return Quat::identity();
     if (states.size() == 1) return states.front().qWC;
@@ -109,18 +121,6 @@ void downsampleBoxAvg(
             dstRow[dx] = static_cast<uint8_t>(sum / std::max(1u, cnt));
         }
     }
-}
-
-inline double sampleBilinearU8(const uint8_t* img, int w, double x, double y) {
-    const int x0 = static_cast<int>(std::floor(x));
-    const int y0 = static_cast<int>(std::floor(y));
-    const double fx = x - x0;
-    const double fy = y - y0;
-    const uint8_t* r0 = img + y0 * w;
-    const uint8_t* r1 = img + (y0 + 1) * w;
-    const double v0 = r0[x0] * (1.0 - fx) + r0[x0 + 1] * fx;
-    const double v1 = r1[x0] * (1.0 - fx) + r1[x0 + 1] * fx;
-    return v0 * (1.0 - fy) + v1 * fy;
 }
 
 void rectifyUnzoomedFrame(
