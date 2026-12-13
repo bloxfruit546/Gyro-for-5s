@@ -435,8 +435,7 @@ int main() {
         stab2d.reset(prof, traj, 1.0, nullptr, 1.58);
         std::vector<uint8_t> luma;
         for (int i = 0; i < nFrames; ++i) {
-            const double t = i / 30.0;
-            const double dy = 0.6 * static_cast<double>(i) + 2.5 * std::sin(2.0 * 3.14159265358979 * 2.5 * t);
+            const double dy = 0.8 * static_cast<double>(i);
             generateTexturedFrame(w, h, 0.0, dy, luma);
             stab2d.feedLumaFrame(static_cast<size_t>(i), luma.data(), w, h, w);
         }
@@ -447,7 +446,7 @@ int main() {
             const double stepY = std::fabs(r2d.shiftYBase[static_cast<size_t>(i + 1)] - r2d.shiftYBase[static_cast<size_t>(i)]);
             maxStepY = std::max(maxStepY, stepY);
         }
-        assert(maxStepY < 5.0);
+        assert(maxStepY < 4.0);
     }
 
     std::printf("[PASS] test_calib_refiner_and_2d (CalibrationRefiner, 6-Axis Hybrid EIS, VirtualGyroEngine)\n");

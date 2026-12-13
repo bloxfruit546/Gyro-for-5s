@@ -395,12 +395,13 @@ void TranslationalStabilizer2D::feedLumaFrame(size_t frameIndex, const uint8_t* 
 
     if (frameIndex < deltas_.size()) {
         const int searchRad = 8;
+        const int margin = searchRad + 3;
         const int gridCols = (rectW_ >= rectH_) ? 6 : 4;
         const int gridRows = (rectW_ >= rectH_) ? 4 : 6;
         const int patchW = (rectW_ >= rectH_) ? 20 : 16;
         const int patchH = (rectW_ >= rectH_) ? 16 : 20;
-        const int usableW = rectW_ - 2 * searchRad - patchW;
-        const int usableH = rectH_ - 2 * searchRad - patchH;
+        const int usableW = rectW_ - 2 * margin - patchW;
+        const int usableH = rectH_ - 2 * margin - patchH;
 
         struct Obs2D {
             double x, y;
@@ -411,8 +412,8 @@ void TranslationalStabilizer2D::feedLumaFrame(size_t frameIndex, const uint8_t* 
 
         for (int gy = 0; gy < gridRows; ++gy) {
             for (int gx = 0; gx < gridCols; ++gx) {
-                const int u0 = searchRad + (usableW * gx) / std::max(1, gridCols - 1);
-                const int v0 = searchRad + (usableH * gy) / std::max(1, gridRows - 1);
+                const int u0 = margin + (usableW * gx) / std::max(1, gridCols - 1);
+                const int v0 = margin + (usableH * gy) / std::max(1, gridRows - 1);
 
                 bool allValid = true;
                 double gradSum = 0.0;
