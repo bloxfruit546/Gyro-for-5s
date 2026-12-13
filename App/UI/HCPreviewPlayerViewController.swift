@@ -178,7 +178,7 @@ final class HCPreviewPlayerViewController: UIViewController {
         presetControl.setTitleTextAttributes([.font: UIFont.systemFont(ofSize: 9.5, weight: .semibold)], for: .normal)
         presetControl.addTarget(self, action: #selector(handlePresetChanged), for: .valueChanged)
 
-        edgeControl.selectedSegmentIndex = 0
+        edgeControl.selectedSegmentIndex = 2
         edgeControl.tintColor = UIColor(white: 0.8, alpha: 1.0)
         edgeControl.setTitleTextAttributes([.font: UIFont.systemFont(ofSize: 9.5, weight: .semibold)], for: .normal)
 

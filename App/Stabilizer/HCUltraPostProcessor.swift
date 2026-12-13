@@ -171,7 +171,8 @@ final class HCUltraPostProcessor {
                         AVVideoAverageBitRateKey: bitrateMbps * 1_000_000,
                         AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
                         AVVideoH264EntropyModeKey: AVVideoH264EntropyModeCABAC,
-                        AVVideoMaxKeyFrameIntervalKey: max(1, fpsInt / 2),
+                        AVVideoMaxKeyFrameIntervalKey: max(1, fpsInt),
+                        AVVideoAllowFrameReorderingKey: false,
                         AVVideoExpectedSourceFrameRateKey: fpsInt
                     ]
                 ])

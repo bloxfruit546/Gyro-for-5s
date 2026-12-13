@@ -328,19 +328,33 @@ void TranslationalStabilizer2D::feedLumaFrame(size_t frameIndex, const uint8_t* 
     double estOmega = 0.0;
     size_t qCur = 0;
     size_t qPrev = 0;
+    double dtFrame = 1.0 / ((profile_.nominalFps > 1.0) ? profile_.nominalFps : 30.0);
     if (nTraj > 0 && frameIndex > 0) {
         qCur = std::min(frameIndex, nTraj - 1);
         qPrev = std::min(frameIndex - 1, nTraj - 1);
         qPrevMid = rawQuats_[qPrev];
         qCorr = (rawQuats_[qCur].conjugate() * qPrevMid).normalized();
+        if (qCur < frameMidTimes_.size() && qPrev < frameMidTimes_.size()) {
+            const double dtMeas = frameMidTimes_[qCur] - frameMidTimes_[qPrev];
+            if (dtMeas > 0.08) {
+                prevRaw_ = scratchDown_;
+                prevRect_ = scratchDown_;
+                prevMask_.assign(static_cast<size_t>(rectW_ * rectH_), 1);
+                hasPrev_ = true;
+                return;
+            }
+            if (dtMeas > 1e-4) {
+                dtFrame = dtMeas;
+            }
+        }
         const double stepAngle = lie::geodesicAngle(qPrevMid, rawQuats_[qCur]);
-        estOmega = stepAngle * ((profile_.nominalFps > 1.0) ? profile_.nominalFps : 30.0);
+        estOmega = stepAngle / std::max(0.005, dtFrame);
     }
 
     const bool useRS = (imuStates_ != nullptr && !imuStates_->empty() &&
                         std::fabs(profile_.readoutTimeSec) > 1e-5 &&
                         frameIndex > 0 && qCur < frameMidTimes_.size() && qPrev < frameMidTimes_.size());
-    const double omegaSkip = useRS ? 2.60 : 1.35;
+    const double omegaSkip = useRS ? 2.10 : 1.35;
     if (estOmega >= omegaSkip) {
         prevRaw_ = scratchDown_;
         prevRect_ = scratchDown_;
@@ -349,7 +363,7 @@ void TranslationalStabilizer2D::feedLumaFrame(size_t frameIndex, const uint8_t* 
         return;
     }
     const double atten = useRS
-        ? ((estOmega > 1.50) ? std::max(0.0, (2.60 - estOmega) / 1.10) : 1.0)
+        ? ((estOmega > 1.10) ? std::max(0.0, (2.10 - estOmega) / 1.00) : 1.0)
         : ((estOmega > 0.65) ? std::max(0.0, (1.35 - estOmega) / 0.70) : 1.0);
 
     const double scaleX = static_cast<double>(rectW_) / static_cast<double>(profile_.inWidth);
@@ -614,7 +628,8 @@ void TranslationalStabilizer2D::feedLumaFrame(size_t frameIndex, const uint8_t* 
                                           ((quadMask & 4) ? 1 : 0) + ((quadMask & 8) ? 1 : 0);
                     if (inlierCnt >= 6 && spreadD >= 4000.0 && quadCount >= 3) {
                         constexpr double kLambda = 180.0;
-                        a = std::min(0.06, std::max(-0.06, numA / (spreadD + kLambda)));
+                        const bool allowScale = (inlierCnt >= 10 && estOmega < 1.20);
+                        a = allowScale ? std::min(0.06, std::max(-0.06, numA / (spreadD + kLambda))) : 0.0;
                         b = std::min(0.05, std::max(-0.05, numB / (spreadD + kLambda)));
                         tx = duBar - (a * xBar - b * yBar);
                         ty = dvBar - (b * xBar + a * yBar);
@@ -627,6 +642,8 @@ void TranslationalStabilizer2D::feedLumaFrame(size_t frameIndex, const uint8_t* 
                         hasSim = false;
                     }
                 }
+                tx = std::min(3.5, std::max(-3.5, tx));
+                ty = std::min(3.5, std::max(-3.5, ty));
                 deltas_[frameIndex] = {tx * atten, ty * atten, 1.0, a * atten, b * atten, hasSim};
             }
         }
@@ -678,11 +695,10 @@ Translational2DResult TranslationalStabilizer2D::finalize(double nominalFps) con
             cumRoll[i] = cumRoll[i - 1] + deltas_[i].dtheta;
             ++validCount;
         } else {
-            const double decay = std::exp(-dt / 0.35);
-            posX[i] = posX[i - 1] * decay;
-            posY[i] = posY[i - 1] * decay;
-            logScale[i] = logScale[i - 1] * decay;
-            cumRoll[i] = cumRoll[i - 1] * decay;
+            posX[i] = posX[i - 1];
+            posY[i] = posY[i - 1];
+            logScale[i] = logScale[i - 1];
+            cumRoll[i] = cumRoll[i - 1];
         }
     }
 
@@ -740,15 +756,15 @@ Translational2DResult TranslationalStabilizer2D::finalize(double nominalFps) con
         return out;
     };
 
-    const double fcHighXY = std::min(8.5, 0.38 * fs);
+    const double fcHighXY = std::min(4.8, 0.35 * fs);
     const std::vector<double> lpX = zeroPhaseButterworthLPF(posX, fcHighXY);
     const std::vector<double> lpY = zeroPhaseButterworthLPF(posY, fcHighXY);
     const std::vector<double> baseDriftX = zeroPhaseButterworthLPF(posX, 0.55);
     const std::vector<double> baseDriftY = zeroPhaseButterworthLPF(posY, 0.55);
 
-    const double fcHighSR = std::min(7.0, 0.35 * fs);
+    const double fcHighSR = std::min(4.0, 0.30 * fs);
     const std::vector<double> lpS = zeroPhaseButterworthLPF(logScale, fcHighSR);
-    const std::vector<double> baseS = zeroPhaseButterworthLPF(logScale, 0.75);
+    const std::vector<double> baseS = zeroPhaseButterworthLPF(logScale, 1.10);
     const std::vector<double> lpR = zeroPhaseButterworthLPF(cumRoll, fcHighSR);
     const std::vector<double> baseR = zeroPhaseButterworthLPF(cumRoll, 1.20);
 
@@ -805,7 +821,7 @@ Translational2DResult TranslationalStabilizer2D::finalize(double nominalFps) con
 
         double sHP = lpS[i] - baseS[i];
         if (std::fabs(sHP) < 0.0015) sHP = 0.0;
-        const double maxLogS = 0.045 * strength_;
+        const double maxLogS = 0.018 * strength_;
         const double sLim = (maxLogS > 1e-6) ? (maxLogS * std::tanh(sHP / maxLogS)) : 0.0;
         res.scaleMult[i] = std::exp(-sLim);
         maxScalePct = std::max(maxScalePct, std::fabs(res.scaleMult[i] - 1.0) * 100.0);

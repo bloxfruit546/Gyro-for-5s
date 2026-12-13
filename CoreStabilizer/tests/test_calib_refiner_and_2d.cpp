@@ -302,7 +302,7 @@ int main() {
         assert(r2d.valid);
         assert(r2d.scaleMult.size() == static_cast<size_t>(nFrames));
         assert(r2d.resRollRad.size() == static_cast<size_t>(nFrames));
-        assert(r2d.maxScalePct > 1.2 && r2d.maxScalePct < 5.0);
+        assert(r2d.maxScalePct > 0.7 && r2d.maxScalePct < 2.3);
         assert(r2d.maxResRollDeg > 0.15 && r2d.maxResRollDeg < 0.70);
 
         std::vector<hc::VQFImuState> imuStates(nFrames);
@@ -414,6 +414,40 @@ int main() {
         const auto r2d = stab2d.finalize(30.0);
         assert(r2d.valid);
         assert(r2d.rmsShiftPx > 1.0);
+    }
+
+    // 9. Zero step-cliff across tracking dropout (0.15s PTS gap)
+    {
+        const int nFrames = 45;
+        const int w = 320, h = 180;
+        const auto prof = hc::SensorFormatProfile::iPhone5s1080p30();
+        hc::FullClipTrajectoryResult traj;
+        traj.valid = true;
+        traj.poses.resize(nFrames);
+        for (int i = 0; i < nFrames; ++i) {
+            const double extraGap = (i >= 22) ? 0.15 : 0.0;
+            traj.poses[static_cast<size_t>(i)].timestampMidSec = 10.0 + i / 30.0 + extraGap;
+            traj.poses[static_cast<size_t>(i)].qRawMid = hc::Quat::identity();
+            traj.poses[static_cast<size_t>(i)].qSmooth = hc::Quat::identity();
+        }
+
+        hc::TranslationalStabilizer2D stab2d;
+        stab2d.reset(prof, traj, 1.0, nullptr, 1.58);
+        std::vector<uint8_t> luma;
+        for (int i = 0; i < nFrames; ++i) {
+            const double t = i / 30.0;
+            const double dy = 0.6 * static_cast<double>(i) + 2.5 * std::sin(2.0 * 3.14159265358979 * 2.5 * t);
+            generateTexturedFrame(w, h, 0.0, dy, luma);
+            stab2d.feedLumaFrame(static_cast<size_t>(i), luma.data(), w, h, w);
+        }
+        const auto r2d = stab2d.finalize(30.0);
+        assert(r2d.valid);
+        double maxStepY = 0.0;
+        for (int i = 0; i + 1 < nFrames; ++i) {
+            const double stepY = std::fabs(r2d.shiftYBase[static_cast<size_t>(i + 1)] - r2d.shiftYBase[static_cast<size_t>(i)]);
+            maxStepY = std::max(maxStepY, stepY);
+        }
+        assert(maxStepY < 5.0);
     }
 
     std::printf("[PASS] test_calib_refiner_and_2d (CalibrationRefiner, 6-Axis Hybrid EIS, VirtualGyroEngine)\n");

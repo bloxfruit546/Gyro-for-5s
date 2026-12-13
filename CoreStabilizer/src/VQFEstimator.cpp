@@ -559,7 +559,7 @@ std::vector<VQFImuState> VQFEstimator::solveOfflineBatch(
             const size_t winB = std::min(nA, std::max<size_t>(10, static_cast<size_t>(std::round(2.0 / dtAvgA))));
             const Vec3 m0 = computeHannMean(aRawI, 0, winB);
             const Vec3 m1 = computeHannMean(aRawI, nA - winB, nA);
-            const double tauG = 1.2;
+            const double tauG = 1.0;
             std::vector<Vec3> cur = aRawI;
             for (int pass = 0; pass < 2; ++pass) {
                 std::vector<Vec3> gFwd(nA, m0);
@@ -590,9 +590,9 @@ std::vector<VQFImuState> VQFEstimator::solveOfflineBatch(
 
     estimateGravityInertial();
 
-    // 2B. Offline 2-Iteration Hann-Windowed Integral Gauss-Newton Gyro Bias Recovery (delta_b)
+    // 2B. Offline Hann-Windowed Integral Gauss-Newton Gyro Bias Recovery / Polish (delta_b)
     const double aSpan = aTs.back() - aTs.front();
-    if (!config.biasAlreadyRefined && !isMoto && nA >= 80 && aSpan >= 2.0) {
+    if (!isMoto && nA >= 80 && aSpan >= 2.0) {
         auto computeHannBlock = [&](size_t sIdx, size_t eIdx) -> Vec3 {
             const size_t m = eIdx - sIdx;
             if (m <= 1) return aRawI[sIdx];
@@ -611,7 +611,9 @@ std::vector<VQFImuState> VQFEstimator::solveOfflineBatch(
         const size_t win = std::min(nA, std::max<size_t>(20, static_cast<size_t>(std::round(1.5 / std::max(1e-4, dtAvg)))));
         const size_t step = std::max<size_t>(10, win / 3);
 
-        for (int bIter = 0; bIter < 2; ++bIter) {
+        const int maxBiasIters = config.biasAlreadyRefined ? 1 : 2;
+        const double maxDeltaStep = config.biasAlreadyRefined ? 0.015 : 0.08;
+        for (int bIter = 0; bIter < maxBiasIters; ++bIter) {
             struct HannBlock {
                 double tMid;
                 size_t idxMid;
@@ -712,9 +714,9 @@ std::vector<VQFImuState> VQFEstimator::solveOfflineBatch(
                 sol[r] = s / M[r][r];
             }
             const Vec3 deltaB(
-                std::max(-0.08, std::min(0.08, sol[0])),
-                std::max(-0.08, std::min(0.08, sol[1])),
-                std::max(-0.08, std::min(0.08, sol[2]))
+                std::max(-maxDeltaStep, std::min(maxDeltaStep, sol[0])),
+                std::max(-maxDeltaStep, std::min(maxDeltaStep, sol[1])),
+                std::max(-maxDeltaStep, std::min(maxDeltaStep, sol[2]))
             );
             if (!std::isfinite(deltaB.x) || !std::isfinite(deltaB.y) || !std::isfinite(deltaB.z) ||
                 deltaB.norm() <= 0.0008) {

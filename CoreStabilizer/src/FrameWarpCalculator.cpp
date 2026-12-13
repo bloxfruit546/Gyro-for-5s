@@ -456,7 +456,7 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
     std::vector<double> zMinForEnvelope(n, baseZoom);
     for (size_t i = 0; i < n; ++i) {
         zMin[i] = evalSliceZoom(i, adjustedSmooth[i], {appliedShiftX[i], appliedShiftY[i]}, appliedRoll[i]);
-        double s = hasScale ? std::min(1.045, std::max(0.955, (*residualScaleMult)[i])) : 1.0;
+        double s = hasScale ? std::min(1.020, std::max(0.980, (*residualScaleMult)[i])) : 1.0;
         if (effMaxZoom > 1.0 && s < 1.0) {
             const double effFrameCap = std::min(2.55, std::max(effMaxZoom, zTwistFloor[i] * 1.14));
             if (zMin[i] / s > effFrameCap) {
@@ -471,22 +471,35 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
     std::vector<double> zSmooth = zMinForEnvelope;
     if (dynamicZoomEnabled) {
         const double effFps = (nominalFps > 1.0) ? nominalFps : 30.0;
-        const int holdFrames = std::max(4, static_cast<int>(std::round(0.65 * effFps)));
-        const int attackFrames = std::max(3, static_cast<int>(std::round(0.30 * effFps)));
+        const int holdFrames = std::max(6, static_cast<int>(std::round(1.20 * effFps)));
+        const int attackFrames = std::max(8, static_cast<int>(std::round(1.40 * effFps)));
 
-        std::vector<double> zHold(n, baseZoom);
+        std::vector<double> sortedEnv = zMinForEnvelope;
+        std::sort(sortedEnv.begin(), sortedEnv.end());
+        const double zP80 = sortedEnv[static_cast<size_t>(0.80 * static_cast<double>(n - 1))];
+        const double zP65 = sortedEnv[static_cast<size_t>(0.65 * static_cast<double>(n - 1))];
+        const double clipDurSec = static_cast<double>(n) * dt;
+        const double floorTarget = (clipDurSec <= 15.0) ? (zP80 * 0.96) : (zP65 * 0.94);
+        const double zFloor = std::max(baseZoom, floorTarget);
+
+        std::vector<double> zMinEnvFloored(n, zFloor);
+        for (size_t i = 0; i < n; ++i) {
+            zMinEnvFloored[i] = std::max(zFloor, zMinForEnvelope[i]);
+        }
+
+        std::vector<double> zHold(n, zFloor);
         for (size_t i = 0; i < n; ++i) {
             const int kLo = std::max(0, static_cast<int>(i) - holdFrames);
-            double peak = zMinForEnvelope[i];
+            double peak = zMinEnvFloored[i];
             for (int k = kLo; k <= static_cast<int>(i); ++k) {
-                peak = std::max(peak, zMinForEnvelope[static_cast<size_t>(k)]);
+                peak = std::max(peak, zMinEnvFloored[static_cast<size_t>(k)]);
             }
             zHold[i] = peak;
         }
 
-        const double alphaRel = std::exp(-dt / 2.50);
-        const double maxDropPerFrame = 0.08 * dt;
-        std::vector<double> zRel(n, baseZoom);
+        const double alphaRel = std::exp(-dt / 3.50);
+        const double maxDropPerFrame = 0.04 * dt;
+        std::vector<double> zRel(n, zFloor);
         zRel[0] = zHold[0];
         for (size_t i = 1; i < n; ++i) {
             if (zHold[i] >= zRel[i - 1]) {
@@ -505,18 +518,20 @@ WarpComputationResult FrameWarpCalculator::computeAllFramesWithRollingShutter(
             for (int k = static_cast<int>(i) + 1; k <= kHi; ++k) {
                 const double u = static_cast<double>(k - static_cast<int>(i)) / static_cast<double>(attackFrames + 1);
                 const double w = 0.5 * (1.0 + std::cos(kPi * u));
-                const double cand = 1.0 + w * (zRel[static_cast<size_t>(k)] - 1.0);
+                const double cand = zFloor + w * std::max(0.0, zRel[static_cast<size_t>(k)] - zFloor);
                 zMax = std::max(zMax, cand);
             }
-            zSmooth[i] = std::max(zMinForEnvelope[i], zMax);
+            zSmooth[i] = std::max(zMinEnvFloored[i], zMax);
         }
 
-        std::vector<double> zPolished = zSmooth;
-        for (size_t i = 1; i + 1 < n; ++i) {
-            const double val = 0.25 * zSmooth[i - 1] + 0.50 * zSmooth[i] + 0.25 * zSmooth[i + 1];
-            zPolished[i] = std::max(zMinForEnvelope[i], val);
+        for (int pass = 0; pass < 2; ++pass) {
+            std::vector<double> zPolished = zSmooth;
+            for (size_t i = 1; i + 1 < n; ++i) {
+                const double val = 0.25 * zSmooth[i - 1] + 0.50 * zSmooth[i] + 0.25 * zSmooth[i + 1];
+                zPolished[i] = std::max(zMinForEnvelope[i], val);
+            }
+            zSmooth = std::move(zPolished);
         }
-        zSmooth = std::move(zPolished);
     } else {
         double staticMax = baseZoom;
         for (double z : zMinForEnvelope) {

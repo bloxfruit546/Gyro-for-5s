@@ -624,7 +624,7 @@ ConstrainedPathResult ConstrainedPathOptimizer::solve(
 
     std::vector<double> uX(n, 0.0), uY(n, 0.0), uZ(n, 0.0);
     const double zoomEconWeight = (config.autoBoostZoom && hasTightZoomLimit)
-        ? (2.80 / std::max(0.25, config.maxZoomCap - 1.0))
+        ? (0.45 / std::max(0.30, config.maxZoomCap - 1.0))
         : 0.0;
 
     AxisParams pxParams{smoothCamX, config.velocityDamping, fps, config.motoMode && !isPortrait, zoomEconWeight, smoothInputScale};

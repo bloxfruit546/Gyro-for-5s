@@ -859,9 +859,9 @@ RefinedCalibration CalibrationRefiner::finalize() {
     double curFocalScale = initFocalScale;
 
     if (pointFrames_.size() >= 6) {
-        const double priorRs = (prior_.readoutMs > 1.0) ? prior_.readoutMs : 15.2;
-        const double rsMin = std::max(2.0, priorRs * 0.55);
-        const double rsMax = std::min(30.0, priorRs * 1.55);
+        const double priorRs = (prior_.readoutMs > 1.0) ? prior_.readoutMs : 12.5;
+        const double rsMin = 4.0;
+        const double rsMax = 24.0;
 
         auto evalFlowCost = [&](double rsMs, double fScale, const double sc[3], const double bi[3]) -> double {
             const double fx = rawFx * fScale;
@@ -894,8 +894,8 @@ RefinedCalibration CalibrationRefiner::finalize() {
                 }
             }
             if (totalPts == 0) return 1e18;
-            const double focalPriorPenalty = 6.0 * (fScale - initFocalScale) * (fScale - initFocalScale);
-            const double rsPriorPenalty = 0.02 * (rsMs - priorRs) * (rsMs - priorRs);
+            const double focalPriorPenalty = 1.5 * (fScale - initFocalScale) * (fScale - initFocalScale);
+            const double rsPriorPenalty = 0.004 * (rsMs - priorRs) * (rsMs - priorRs);
             return (totalCost / static_cast<double>(totalPts)) + focalPriorPenalty + rsPriorPenalty;
         };
 
@@ -933,15 +933,27 @@ RefinedCalibration CalibrationRefiner::finalize() {
         }
         solvePerAxisScaleAndBias(curFocalScale / initFocalScale, curReadoutMs, curScale, curBias);
 
-        const double fStep[9] = {-0.08, -0.05, -0.03, -0.015, 0.0, 0.015, 0.03, 0.05, 0.08};
+        const double fStep[11] = {-0.14, -0.10, -0.07, -0.04, -0.02, 0.0, 0.02, 0.04, 0.07, 0.10, 0.14};
         double bestF = curFocalScale;
         double baseFCost = evalFlowCost(curReadoutMs, curFocalScale, curScale, curBias);
         for (double df : fStep) {
-            const double testF = std::max(0.85, std::min(1.18, curFocalScale + df));
+            const double testF = std::max(0.82, std::min(1.20, curFocalScale + df));
             double testScale[3], testBias[3];
             solvePerAxisScaleAndBias(testF / initFocalScale, curReadoutMs, testScale, testBias);
             const double c = evalFlowCost(curReadoutMs, testF, testScale, testBias);
-            if (c < baseFCost * 0.985) {
+            if (c < baseFCost * 0.995) {
+                baseFCost = c;
+                bestF = testF;
+            }
+        }
+        const double fFine[5] = {-0.015, -0.0075, 0.0, 0.0075, 0.015};
+        const double coarseBestF = bestF;
+        for (double df : fFine) {
+            const double testF = std::max(0.82, std::min(1.20, coarseBestF + df));
+            double testScale[3], testBias[3];
+            solvePerAxisScaleAndBias(testF / initFocalScale, curReadoutMs, testScale, testBias);
+            const double c = evalFlowCost(curReadoutMs, testF, testScale, testBias);
+            if (c < baseFCost * 0.995) {
                 baseFCost = c;
                 bestF = testF;
             }

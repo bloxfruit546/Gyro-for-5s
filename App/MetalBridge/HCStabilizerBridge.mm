@@ -164,7 +164,7 @@ void downsampleLumaBox(
         _horizonAmount = 1.0;
         _horizonTiltOffsetDeg = 0.0;
         _casSharpenStrength = 0.45f;
-        _edgeFillMode = 1;
+        _edgeFillMode = 0;
         _enableTranslational2D = YES;
         _enableClosedLoopRefiner = YES;
         _useL1OptimalPath = YES;

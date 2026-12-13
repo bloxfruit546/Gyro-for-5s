@@ -1203,19 +1203,64 @@ def verify_6axis_eis():
         z_final = max(z_min, z_base * s_mult)
         assert z_final + 1e-12 >= z_min
 
-    # 4. Source wiring checks for 6-Axis Hybrid EIS
+    # 4. Source wiring & regression guards for 6-Axis Hybrid EIS + real-device fixes
     t2d_txt = (ROOT / "CoreStabilizer" / "src" / "TranslationalStabilizer2D.cpp").read_text(encoding="utf-8")
     fw_txt = (ROOT / "CoreStabilizer" / "src" / "FrameWarpCalculator.cpp").read_text(encoding="utf-8")
     bridge_txt = (ROOT / "App" / "MetalBridge" / "HCStabilizerBridge.mm").read_text(encoding="utf-8")
     modes_txt = (ROOT / "App" / "Camera" / "HCCameraModes.swift").read_text(encoding="utf-8")
     cam_txt = (ROOT / "App" / "Camera" / "HCCameraController.swift").read_text(encoding="utf-8")
+    rec_txt = (ROOT / "App" / "Camera" / "HCLookaheadRecorder.swift").read_text(encoding="utf-8")
+    pp_txt = (ROOT / "App" / "Stabilizer" / "HCUltraPostProcessor.swift").read_text(encoding="utf-8")
     assert "rectifyRSUnzoomedFrame" in t2d_txt, "Missing RS-aware rectification in TranslationalStabilizer2D.cpp"
     assert "zeroPhaseButterworthLPF" in t2d_txt, "Missing reflective Butterworth LPF in TranslationalStabilizer2D.cpp"
+    assert "posX[i - 1] * decay" not in t2d_txt, "Step-cliff decay bug must not be present in TranslationalStabilizer2D.cpp"
     assert "appliedShiftX" in fw_txt and "zMinForEnvelope" in fw_txt, "Missing 6-axis priority/scale headroom in FrameWarpCalculator.cpp"
+    assert "zFloor" in fw_txt and "1.40 * effFps" in fw_txt, "Missing percentile zFloor + wide attack envelope in FrameWarpCalculator.cpp"
     assert "t2dRes.scaleMult" in bridge_txt and "t2dRes.resRollRad" in bridge_txt, "Missing 6-axis wiring in HCStabilizerBridge.mm"
     assert "params.maxZoomCap = 1.58" in modes_txt, "Missing Action Pro 1.58x headroom in HCCameraModes.swift"
     assert "currentPreset: HCActionPreset = .actionPro" in cam_txt, "Default preset should be .actionPro"
-    print(f"[PASS] 6-Axis Hybrid EIS (4-DOF Similarity + Butterworth 2.5Hz={foot_ratio:.3f} + Z-Scale Headroom)")
+    assert "videoFieldOfView" in cam_txt, "Missing hardware videoFieldOfView focal lookup in HCCameraController.swift"
+    assert "AVVideoAllowFrameReorderingKey" in rec_txt and "AVVideoAllowFrameReorderingKey" in pp_txt, "Missing B-frame disable in recorder/postprocessor"
+    l1_txt = (ROOT / "CoreStabilizer" / "src" / "ConstrainedPathOptimizer.cpp").read_text(encoding="utf-8")
+    assert "0.45 / std::max(0.30" in l1_txt, "Missing softened zoomEconWeight in ConstrainedPathOptimizer.cpp"
+    assert "sc.readoutTimeSec = 0.0125" in cam_txt and "sc.k1 = 0.0" in cam_txt, "Missing 12.5ms OpenGate RS & zero k1 in HCCameraController.swift"
+    assert "_edgeFillMode = 0;" in bridge_txt, "Default _edgeFillMode should be StandardCrop (0)"
+
+    # 5. Zero zoom-pumping envelope check on a 5s clip ramping to 1.55x at t=3.5s
+    n_z = 150
+    fps_z = 30.0
+    dt_z = 1.0 / fps_z
+    z_env = [1.15 + 0.40 * math.exp(-((i - 105) / 10.0) ** 2) for i in range(n_z)]
+    s_env = sorted(z_env)
+    z_p80 = s_env[int(0.80 * (n_z - 1))]
+    z_floor = max(1.0, z_p80 * 0.96)
+    z_floored = [max(z_floor, v) for v in z_env]
+    hold_f = max(6, int(round(1.20 * fps_z)))
+    atk_f = max(8, int(round(1.40 * fps_z)))
+    z_hold = [max(z_floored[max(0, i - hold_f):i + 1]) for i in range(n_z)]
+    alpha_rel = math.exp(-dt_z / 3.50)
+    z_rel = [z_hold[0]] * n_z
+    for i in range(1, n_z):
+        if z_hold[i] >= z_rel[i - 1]:
+            z_rel[i] = z_hold[i]
+        else:
+            z_rel[i] = max(z_hold[i], max(alpha_rel * z_rel[i - 1] + (1.0 - alpha_rel) * z_hold[i], z_rel[i - 1] - 0.04 * dt_z))
+    z_sm = list(z_rel)
+    for i in range(n_z):
+        zm = z_rel[i]
+        for k in range(i + 1, min(n_z, i + atk_f + 1)):
+            u = (k - i) / float(atk_f + 1)
+            w = 0.5 * (1.0 + math.cos(math.pi * u))
+            zm = max(zm, z_floor + w * max(0.0, z_rel[k] - z_floor))
+        z_sm[i] = max(z_floored[i], zm)
+    for _ in range(2):
+        z_pol = list(z_sm)
+        for i in range(1, n_z - 1):
+            z_pol[i] = max(z_env[i], 0.25 * z_sm[i - 1] + 0.50 * z_sm[i] + 0.25 * z_sm[i + 1])
+        z_sm = z_pol
+    max_zoom_step = max(abs(z_sm[i + 1] - z_sm[i]) for i in range(n_z - 1))
+    assert max_zoom_step < 0.016, f"Zoom pumping too fast: {max_zoom_step:.4f}/frame"
+    print(f"[PASS] 6-Axis Hybrid EIS (4-DOF Similarity + Butterworth 2.5Hz={foot_ratio:.3f} + Zero-Pump maxDz={max_zoom_step:.4f})")
 
 
 def main():

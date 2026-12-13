@@ -452,12 +452,13 @@ OpticalAutoSyncResult OpticalAutoSync::solve(
         double num = 0.0;
         double den = 0.0;
         for (size_t k = 0; k < pairs.size(); ++k) {
-            const double gSq = gCamBest[k].normSquared();
-            if (gSq < 0.01) continue;
-            const double err = (pairs[k].omegaVis - gCamBest[k] * fScale).norm();
+            const double gXY = gCamBest[k].x * gCamBest[k].x + gCamBest[k].y * gCamBest[k].y;
+            if (gXY < 0.01) continue;
+            const double err = std::hypot(pairs[k].omegaVis.x - gCamBest[k].x * fScale,
+                                          pairs[k].omegaVis.y - gCamBest[k].y * fScale);
             const double w = (err <= 0.25) ? 1.0 : (0.25 / err);
-            num += w * pairs[k].omegaVis.dot(gCamBest[k]);
-            den += w * gSq;
+            num += w * (pairs[k].omegaVis.x * gCamBest[k].x + pairs[k].omegaVis.y * gCamBest[k].y);
+            den += w * gXY;
         }
         if (den > 1e-6) {
             fScale = std::max(0.88, std::min(1.14, num / den));

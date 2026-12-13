@@ -64,6 +64,7 @@ final class HCLookaheadRecorder {
     private var latestThumbnail: UIImage?
 
     private let recordingFlagLock = NSLock()
+    private let sidecarLock = NSLock()
     private var _isRecording = false
     var isRecording: Bool {
         recordingFlagLock.lock()
@@ -234,7 +235,7 @@ final class HCLookaheadRecorder {
             let inW = Int(sensorConfig.inWidth)
             let inH = Int(sensorConfig.inHeight)
             let fpsInt = max(1, Int(round(sensorConfig.nominalFps)))
-            let bitrateMbps = (inH >= 1000) ? 38 : (fpsInt >= 60 ? 34 : 26)
+            let bitrateMbps = (inH >= 1300) ? 24 : (fpsInt >= 60 ? 22 : 20)
 
             do {
                 let writer = try AVAssetWriter(outputURL: rawURL, fileType: .mov)
@@ -244,7 +245,8 @@ final class HCLookaheadRecorder {
                     AVVideoAverageBitRateKey: bitrateMbps * 1_000_000,
                     AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
                     AVVideoH264EntropyModeKey: AVVideoH264EntropyModeCABAC,
-                    AVVideoMaxKeyFrameIntervalKey: max(1, fpsInt / 2),
+                    AVVideoMaxKeyFrameIntervalKey: max(1, fpsInt),
+                    AVVideoAllowFrameReorderingKey: false,
                     AVVideoExpectedSourceFrameRateKey: fpsInt
                 ]
                 let vSettings: [String: Any] = [
@@ -295,7 +297,9 @@ final class HCLookaheadRecorder {
                 self.assetWriter = writer
                 self.videoInput = vIn
                 self.audioInput = aIn
+                self.sidecarLock.lock()
                 self.sidecarWriter = sw
+                self.sidecarLock.unlock()
                 self.activeUUID = uuid
                 self.activeRawMovURL = rawURL
                 self.activeSidecarURL = scURL
@@ -321,15 +325,15 @@ final class HCLookaheadRecorder {
     }
 
     func pushImuGyro(timestampSec: Double, gx: Double, gy: Double, gz: Double) {
-        writerQueue.async { [weak self] in
-            _ = self?.sidecarWriter?.writeGyroTimestamp(timestampSec, gx: gx, gy: gy, gz: gz)
-        }
+        sidecarLock.lock()
+        _ = sidecarWriter?.writeGyroTimestamp(timestampSec, gx: gx, gy: gy, gz: gz)
+        sidecarLock.unlock()
     }
 
     func pushImuAccel(timestampSec: Double, ax: Double, ay: Double, az: Double) {
-        writerQueue.async { [weak self] in
-            _ = self?.sidecarWriter?.writeAccelTimestamp(timestampSec, ax: ax, ay: ay, az: az)
-        }
+        sidecarLock.lock()
+        _ = sidecarWriter?.writeAccelTimestamp(timestampSec, ax: ax, ay: ay, az: az)
+        sidecarLock.unlock()
     }
 
     func enqueueVideoSample(
@@ -400,12 +404,14 @@ final class HCLookaheadRecorder {
                         isFrontCamera: self.activeIsFrontCamera
                     )
                 }
+                self.sidecarLock.lock()
                 _ = self.sidecarWriter?.writeFrameIndex(
                     self.frameCounter,
                     ptsSec: ptsSec,
                     exposureSec: exposureSec,
                     iso: iso
                 )
+                self.sidecarLock.unlock()
                 self.frameCounter += 1
             }
         }
@@ -436,8 +442,10 @@ final class HCLookaheadRecorder {
 
             self.videoInput?.markAsFinished()
             self.audioInput?.markAsFinished()
+            self.sidecarLock.lock()
             self.sidecarWriter?.close()
             self.sidecarWriter = nil
+            self.sidecarLock.unlock()
 
             guard let writer = self.assetWriter,
                   let rawURL = self.activeRawMovURL,

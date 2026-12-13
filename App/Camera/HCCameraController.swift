@@ -714,11 +714,16 @@ final class HCCameraController: NSObject {
         sc.nominalFps = clampFps
         sc.isFrontCamera = isUsingFrontCamera
         sc.isOpenGate4x3 = usedOpenGate
-        sc.k1 = isUsingFrontCamera ? 0.010 : 0.012
-        sc.k2 = isUsingFrontCamera ? -0.018 : -0.022
+        sc.k1 = 0.0
+        sc.k2 = 0.0
         sc.userZoomFactor = hwZoom
 
-        if usedOpenGate {
+        let hwFovDeg = Double(chosenFormat?.videoFieldOfView ?? 0)
+        if hwFovDeg >= 35.0 && hwFovDeg <= 85.0 {
+            let f = (0.5 * Double(chosenW)) / tan(hwFovDeg * Double.pi / 360.0)
+            baseSensorFx = f
+            baseSensorFy = f
+        } else if usedOpenGate {
             let f = Double(chosenW) * (2722.5 / 3264.0)
             baseSensorFx = f
             baseSensorFy = f
@@ -738,7 +743,7 @@ final class HCCameraController: NSObject {
         sc.cx = 0.5 * Double(chosenW)
         sc.cy = 0.5 * Double(chosenH)
         if usedOpenGate {
-            sc.readoutTimeSec = 0.0195
+            sc.readoutTimeSec = 0.0125
         } else if sc.outWidth == 1280 {
             sc.readoutTimeSec = (usedFastReadout120 || clampFps >= 59.0) ? 0.0074 : 0.0145
         } else {
